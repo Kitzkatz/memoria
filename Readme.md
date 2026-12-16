@@ -1,4 +1,4 @@
-# Memoria V4.5
+# Memoria V2.0.0
 
 **Local-first, LLM-agnostic memory system with parallel hybrid retrieval, multi-signal ranking, declarative type routing, and a plugin-based architecture.**
 
