@@ -3,34 +3,76 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "memory-daemon"
-version = "0.3.0"
+name = "kitzkatz-memoria"
+version = "2.0.0"
 description = "Local-first cognitive memory engine for LLMs"
 readme = "README.md"
-authors = [{name = "Your Name", email = "you@example.com"}]
-license = {text = "MIT"}
-requires-python = ">=3.10"
+authors = [{name = "Kitzkatz", email = "Kitzkatz-memoria@proton.me"}]
+license = "MIT"
+requires-python = ">=3.12"
+
 dependencies = [
-    "pydantic>=2.0.0",
     "faiss-cpu>=1.7.4",
+    "sentence-transformers==5.6.0",
     "numpy>=1.24.0",
-    "sentence-transformers>=2.2.0",
-    "requests>=2.28.0",
+    "pydantic>=2.0.0",
     "fastapi>=0.100.0",
     "uvicorn[standard]>=0.23.0",
+    "requests>=2.31.0",
+    "pdfplumber>=0.10.0",
+    "tree-sitter>=0.20.0",
+    "tree-sitter-language-pack==0.9.1",
+    "mcp>=2.2.0",
+    "obsidianmd-parser>=0.4.1",
+    "pluggy>=1.6,<2.0",
+    "watchdog>=3.0.0",
+    "scipy>=1.10.0",
+    "jinja2>=3.1.0",
+    "platformdirs>=4.0.0",
 ]
+
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+onnx = ["onnxruntime>=1.16.0"]
+probulator = ["pyyaml>=6.0", "python-docx>=1.0.0", "openpyxl>=3.1.0", "pyarrow>=14.0.0"]
+
 [project.scripts]
 memory = "cli:main"
 memory-tui = "tui:main"
+memoria-mcp = "memoria_mcp.server:main"
+memoria-probulate = "benchmark.probulator.cli:main"
+memoria-hub = "hub.cli:main"
+memoria-massingest = "massingest.cli:main"
+memoria-dist = "distributed.__main__:main"
+memoria-perf = "perf.__main__:main"
 
 [tool.setuptools]
 package-dir = {"" = "."}
-packages = {find = {where = [".",], include = ["*"]}}
+include-package-data = true
+packages = {find = {where = ["."], include = ["*"], exclude = ["tests*", "*.tests*"]}}
+py-modules = ["_version", "cli", "tui", "app", "gui", "main"]
 
-# Alternatively, to include all subfolders:
-# packages = find_packages(where=".")
+[tool.setuptools.package-data]
+cache = ["config_template.toml"]
+retrieval = ["synonyms.json"]
+ranking = ["signal_registry.json"]
+memory = ["models/all-MiniLM-L6-v2/**/*", "chat_templates/*"]
+templates = ["index.html"]
+hub = ["static/*.html"]
+benchmark = ["*.json", "*.md"]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "tests",
+    "benchmark",
+    "benchmark/obsidian/tests",
+    "core/tests",
+    "benchmark/github/tests",
+    "benchmark/probulator/tests",
+    
+]

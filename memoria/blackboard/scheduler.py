@@ -217,6 +217,7 @@ class Scheduler:
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
 
         self.handlers = {}
+        self.worker_plugins = {}
 
         # task_id -> TaskExecution
         self.executions = {}
@@ -233,6 +234,32 @@ class Scheduler:
 
     def register_worker(self, task_type, handler):
         self.handlers[task_type] = handler
+
+    def register_worker_plugin(self, worker):
+        """Register a new-style worker plugin without changing legacy handlers."""
+        name = getattr(worker, "name", None)
+        process = getattr(worker, "process", None)
+        if not isinstance(name, str) or not name:
+            raise ValueError("Worker plugin must expose a non-empty name")
+        if not callable(process):
+            raise TypeError(f"Worker plugin '{name}' must implement process(payload)")
+        if name in self.handlers:
+            raise ValueError(f"Worker name '{name}' is already registered")
+
+        def _plugin_handler(payload):
+            result = process(payload)
+            if result is None:
+                result = {}
+            if not isinstance(result, dict):
+                raise TypeError(
+                    f"Worker plugin '{name}' must return a result dictionary"
+                )
+            result["source"] = name
+            result.setdefault("candidates", [])
+            return result
+
+        self.handlers[name] = _plugin_handler
+        self.worker_plugins[name] = worker
 
     # ------------------------------------------------------------------
     # Submission
@@ -400,6 +427,7 @@ class Scheduler:
         cancelled = []
 
         completed_sources = set()
+        pending_sources = set()
 
         with self.lock:
             executions = {
@@ -431,6 +459,15 @@ class Scheduler:
             else:
                 pending.append(tid)
 
+                pending_source = self._source_for_execution(execution)
+
+                if pending_source:
+                    pending_sources.add(pending_source)
+
+        # A source type only counts as covered once none of its tasks
+        # (e.g. other shards of the same worker) are still pending.
+        completed_sources -= pending_sources
+
         completed_results = {}
 
         with self.lock:
@@ -459,6 +496,7 @@ class Scheduler:
             ),
 
             "completed_sources": completed_sources,
+            "pending_sources": pending_sources,
 
             "completed_results": completed_results,
         }
@@ -514,7 +552,9 @@ class Scheduler:
         # ---- Plugin hook: pre-scheduler ----
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_scheduler_pre(task_ids)
+                self.plugin_manager.memoria_scheduler_pre(
+                    task_ids=task_ids,
+                )
             except Exception as e:
                 debug(f"[Plugin] scheduler_pre error: {e}")
 
@@ -660,7 +700,9 @@ class Scheduler:
         # ---- Plugin hook: post-scheduler ----
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_scheduler_post(execution_result)
+                self.plugin_manager.memoria_scheduler_post(
+                    execution_result=execution_result,
+                )
             except Exception as e:
                 debug(f"[Plugin] scheduler_post error: {e}")
 
@@ -865,6 +907,42 @@ class Scheduler:
 
         return to_clear
 
+    def release_tasks(self, task_ids):
+        """
+        Drop records for tasks a caller has finished consuming.
+
+        Terminal tasks are removed immediately.  Tasks still running (for
+        example sources cut off by a retrieval deadline) are removed as soon
+        as they finish, so their late results are discarded instead of
+        accumulating for the life of the process.
+
+        Returns the task ids that were still outstanding.
+        """
+
+        task_ids = list(task_ids)
+
+        self.cleanup_tasks(task_ids)
+
+        outstanding = []
+
+        with self.lock:
+            for tid in task_ids:
+                if tid not in self.executions:
+                    continue
+
+                future = self.futures.get(tid)
+
+                if future is None:
+                    continue
+
+                outstanding.append(tid)
+
+                future.add_done_callback(
+                    lambda _f, _tid=tid: self.cleanup_tasks([_tid])
+                )
+
+        return outstanding
+
     # ------------------------------------------------------------------
     # Inspection
     # ------------------------------------------------------------------
@@ -908,16 +986,11 @@ class Scheduler:
     def clear_completed(self):
         """Remove completed/failed tasks from blackboard."""
 
-        if hasattr(
-            self.blackboard,
-            "clear_completed",
-        ):
-            self.blackboard.clear_completed()
-        else:
-            debug(
-                "Scheduler.clear_completed: "
-                "blackboard has no clear_completed()"
-            )
+        clear = getattr(self.blackboard, "clear_completed_tasks", None)
+        if callable(clear):
+            return clear()
+        debug("Scheduler.clear_completed: blackboard has no clear_completed_tasks()")
+        return 0
 
     # ------------------------------------------------------------------
     # Shutdown

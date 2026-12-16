@@ -15,6 +15,18 @@ class ScoreNormalizer:
         if not candidates:
             return candidates
 
+        # A single invalid score otherwise poisons the whole NumPy mean/std
+        # calculation and turns every normalized score into NaN.
+        for candidate in candidates:
+            try:
+                score = float(candidate.base_score)
+            except (TypeError, ValueError):
+                score = 0.0
+            if not np.isfinite(score):
+                score = 0.0
+                candidate.diagnostics["invalid_base_score_replaced"] = True
+            candidate.base_score = score
+
         method = getattr(settings, "SCORE_NORMALIZER_METHOD", "zscore")
 
         if method == "minmax":

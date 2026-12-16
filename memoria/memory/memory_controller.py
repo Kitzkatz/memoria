@@ -5,6 +5,7 @@ from memory.goal_tracker import GoalTracker
 from graph.entity_store import EntityStore
 from cache.config import settings
 from pathlib import Path
+from system._index_sync import sync_indexes_after_update, sync_indexes_after_delete
 
 
 class MemoryController:
@@ -37,6 +38,38 @@ class MemoryController:
     def update_goal(self, goal_id, progress=None, status=None):
         return self.goals.update_goal(goal_id, progress=progress, status=status)
 
+    def fetch(self, mem_id):
+        return self.system.db.fetch(mem_id)
+
+    def update(self, mem_id, **kwargs):
+        # Normalize changed text with the same extractor the store path uses,
+        # so BM25/FTS5/embedding input does not drift from ingest-time values.
+        if kwargs.get("text") is not None and kwargs.get("normalized_text") is None:
+            extractor = getattr(self.system, "extractor", None)
+            if extractor is not None:
+                try:
+                    extracted = extractor.extract(kwargs["text"])
+                    normalized = getattr(extracted, "normalized_text", None)
+                    if isinstance(normalized, str) and normalized:
+                        kwargs["normalized_text"] = normalized
+                        extracted_tokens = getattr(extracted, "tokens", None)
+                        if kwargs.get("tokens") is None and isinstance(extracted_tokens, list) and extracted_tokens:
+                            kwargs["tokens"] = extracted_tokens
+                            if kwargs.get("token_count") is None:
+                                kwargs["token_count"] = len(extracted_tokens)
+                except Exception as exc:  # fall back to db-level normalization
+                    debug(f"[CONTROLLER] extractor failed during update: {exc}")
+        result = self.system.db.update(mem_id, **kwargs)
+        sync_indexes_after_update(self.system, mem_id, kwargs)
+        return result
+
+    def delete(self, mem_id):
+        result = self.system.db.delete(mem_id)
+        # crud.delete() returns False for unknown / already-deleted IDs;
+        # skip the expensive index rebuilds for those.
+        if result is not False:
+            sync_indexes_after_delete(self.system, mem_id)
+        return result
     def list_goals(self, status=None):
         return self.goals.list_goals(status=status)
 
@@ -45,6 +78,38 @@ class MemoryController:
 
     def reflect(self):
         return self.system.reflect()
+
+    def stats(self) -> dict:
+        """Return system-wide memory statistics."""
+        stats = {
+            "memory_count": self.system.db.count(),
+            "goals": len(self.list_goals()),
+        }
+
+        # Optional system components
+        vector_store = getattr(self.system, "vector_store", None)
+        if vector_store is not None:
+            try:
+                stats["vector_count"] = vector_store.count()
+            except Exception:
+                pass
+
+        embedding_cache = getattr(self.system, "embedding_cache", None)
+        if embedding_cache is not None:
+            try:
+                stats["embedding_cache"] = embedding_cache.count()
+            except Exception:
+                pass
+
+        # Optional relevance manager
+        relevance_manager = getattr(self.system, "relevance_manager", None)
+        if relevance_manager is not None:
+            try:
+                stats["relevance"] = relevance_manager.stats()
+            except Exception:
+                pass
+
+        return stats
 
     def chat(self, prompt: str, top_n=None, template=None, template_vars=None):
         """
@@ -92,13 +157,20 @@ class MemoryController:
 
         # 5. Send to LLM
         reply = self.llm.chat(full_prompt)
-        print("CONTROLLER:", repr(reply))
+        
         return reply
-
+    def raw_chat(self, prompt: str) -> str:
+        """
+        Send a prompt directly to the configured LLM without retrieval.
+        """
+        return self.llm.chat(prompt)
     def _load_default_template(self):
         """Load the default template from config path."""
         template_dir = getattr(settings, "CHAT_TEMPLATE_DIR", "chat_templates")
-        template_file = getattr(settings, "CHAT_TEMPLATE_FILE", "llama3.txt")
+        template_name = str(getattr(settings, "CHAT_TEMPLATE", "llama3"))
+        template_file = str(getattr(settings, "CHAT_TEMPLATE_FILE", "llama3.txt"))
+        if template_file == "llama3.txt" and template_name != "llama3":
+            template_file = f"{template_name}.txt"
         path = Path(template_dir) / template_file
         if path.exists():
             return self._load_template_from_file(path)

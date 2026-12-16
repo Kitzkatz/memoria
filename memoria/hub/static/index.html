@@ -1,0 +1,741 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memoria Hub</title>
+<style>
+:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232d;--line:#2b3440;--text:#e6edf3;--dim:#8b98a8;--accent:#4f9dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--violet:#a371f7;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#fff;--panel2:#f0f3f6;--line:#d0d7de;--text:#1f2328;--dim:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--violet:#8250df}}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--accent)}
+#app{display:grid;grid-template-columns:210px 1fr;height:100%}
+nav{background:var(--panel);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:4px;overflow:auto}
+nav h1{font-size:16px;margin:2px 8px 12px;letter-spacing:.3px}nav h1 small{display:block;color:var(--dim);font-weight:400;font-size:11px}
+nav button{background:none;border:0;text-align:left;padding:8px 10px;border-radius:7px;cursor:pointer;color:var(--dim);display:flex;justify-content:space-between;align-items:center}
+nav button:hover{background:var(--panel2);color:var(--text)}nav button.on{background:var(--panel2);color:var(--text);box-shadow:inset 3px 0 0 var(--accent)}
+.badge{background:var(--accent);color:#fff;border-radius:10px;padding:0 7px;font-size:11px}
+main{overflow:auto;padding:18px 22px 60px}
+h2{margin:0 0 4px;font-size:20px}.sub{color:var(--dim);margin:0 0 16px}
+h3{margin:16px 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim)}
+.grid{display:grid;gap:12px}.g2{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}.g3{grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}.g4{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card.click{cursor:pointer}.card.click:hover{border-color:var(--accent)}.card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.kpi{font-size:24px;font-weight:600}.kpi small{font-size:12px;color:var(--dim);font-weight:400}.lbl{color:var(--dim);font-size:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{flex:1}
+.btn{background:var(--panel2);border:1px solid var(--line);padding:6px 12px;border-radius:7px;cursor:pointer}.btn:hover{border-color:var(--accent)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}.btn.bad{border-color:var(--bad);color:var(--bad)}.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.sm{padding:2px 8px;font-size:12px}
+input[type=text],input[type=number],select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:100%}
+input:focus,select:focus,textarea:focus{outline:1px solid var(--accent)}
+.field{margin-bottom:10px}.field label{display:block;font-size:12px;color:var(--dim);margin-bottom:3px}.field .help{font-size:11px;color:var(--dim);margin-top:2px}
+.field.req label::after{content:" *";color:var(--bad)}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;border:1px solid var(--line);color:var(--dim)}
+.pill.ok{color:var(--ok);border-color:var(--ok)}.pill.bad{color:var(--bad);border-color:var(--bad)}.pill.warn{color:var(--warn);border-color:var(--warn)}.pill.run{color:var(--accent);border-color:var(--accent)}.pill.vio{color:var(--violet);border-color:var(--violet)}
+.bar{height:10px;background:var(--panel2);border-radius:6px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent);transition:width .4s}
+.stack{display:flex;height:16px;border-radius:5px;overflow:hidden;background:var(--panel2)}.stack>i{display:block;height:100%}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--dim);font-weight:500;position:sticky;top:0;background:var(--panel);cursor:pointer;white-space:nowrap}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+.tablewrap{max-height:460px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+pre,code,.mono{font-family:var(--mono);font-size:12px}pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-all}
+#log{height:340px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.warnbox{border-left:3px solid var(--warn);background:var(--panel2);padding:6px 10px;margin:6px 0;border-radius:4px;font-size:13px}.warnbox.error{border-color:var(--bad)}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:12px;flex-wrap:wrap}.tabs button{background:none;border:0;padding:7px 12px;color:var(--dim);cursor:pointer;border-bottom:2px solid transparent}.tabs button.on{color:var(--text);border-color:var(--accent)}
+.split{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px}@media(max-width:1100px){.split{grid-template-columns:1fr}#app{grid-template-columns:150px 1fr}}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50}.modal>.card{width:min(760px,94vw);max-height:84vh;display:flex;flex-direction:column}
+.modal .list{overflow:auto;flex:1;border:1px solid var(--line);border-radius:8px;margin:8px 0}
+.item{display:flex;gap:8px;padding:5px 10px;cursor:pointer;align-items:center}.item:hover{background:var(--panel2)}.item .sz{margin-left:auto;color:var(--dim);font-size:12px}
+.spark{width:100%;height:70px;display:block}
+.legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dim);margin-top:4px}.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+.src-default{color:var(--dim)}.src-env{color:var(--warn)}.src-override{color:var(--violet)}.src-toml{color:var(--accent)}[class*=src-profile]{color:var(--ok)}
+.hl{background:rgba(210,153,34,.28)}
+.empty{color:var(--dim);padding:20px;text-align:center}
+.toast{position:fixed;right:16px;bottom:16px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);padding:10px 14px;border-radius:8px;z-index:90;max-width:420px}
+.toast.bad{border-left-color:var(--bad)}
+</style>
+</head>
+<body>
+<div id="app">
+  <nav id="nav"></nav>
+  <main id="main"></main>
+</div>
+<script>
+"use strict";
+/* ============================== helpers ============================== */
+const $ = (s, r) => (r || document).querySelector(s);
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = !!v;
+    else if (k === "disabled") el.disabled = !!v;
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.appendChild(kid && kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const clear = el => { while (el.firstChild) el.removeChild(el.firstChild); return el; };
+const fmtInt = n => (n === null || n === undefined || Number.isNaN(+n)) ? "–" : Math.round(+n).toLocaleString();
+const fmtNum = (n, d = 1) => (n === null || n === undefined || Number.isNaN(+n)) ? "–" : (+n).toFixed(d);
+const fmtBytes = n => { if (n == null) return "–"; const u = ["B","KB","MB","GB","TB"]; let i = 0, v = +n; while (v >= 1024 && i < 4) { v /= 1024; i++; } return v.toFixed(i ? 1 : 0) + " " + u[i]; };
+const fmtDur = s => { s = Math.max(0, Math.floor(+s || 0)); const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60; return d ? `${d}d ${hh}h ${m}m` : hh ? `${hh}h ${m}m ${ss}s` : m ? `${m}m ${ss}s` : `${ss}s`; };
+const fmtTime = t => t ? new Date(t * 1000).toLocaleString() : "–";
+const COLORS = ["#4f9dff","#3fb950","#d29922","#f85149","#a371f7","#39c5cf","#ff7b72","#db61a2","#7ee787","#ffa657","#79c0ff","#8b949e"];
+let toastTimer = null;
+function toast(msg, bad) { const old = $(".toast"); if (old) old.remove(); const t = h("div", { class: "toast" + (bad ? " bad" : "") }, msg); document.body.appendChild(t); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.remove(), bad ? 7000 : 3200); }
+
+const TOKEN = (() => { try { const u = new URL(location.href); const t = u.searchParams.get("token"); if (t) sessionStorage.setItem("hubtoken", t); return sessionStorage.getItem("hubtoken") || ""; } catch (e) { return ""; } })();
+async function api(path, opts) {
+  opts = opts || {};
+  const headers = { "X-Hub-Request": "1" };
+  if (TOKEN) headers["X-Hub-Token"] = TOKEN;
+  let body;
+  if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opts.body); }
+  const res = await fetch(path, { method: opts.method || "GET", headers, body });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* non-json */ }
+  if (!res.ok) { const err = new Error((data && data.error) || res.statusText); err.data = data; err.status = res.status; throw err; }
+  return data;
+}
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("hub." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem("hub." + k, JSON.stringify(v)); } catch (e) { /* ignore */ } },
+};
+
+/* ============================== state ============================== */
+const S = {
+  meta: null, adapters: [], byId: {}, profiles: [], activeProfiles: [], schema: null, system: null,
+  view: "dashboard",
+  run: { adapter: null, values: {}, profiles: null, overrides: store.get("overrides", {}), plan: null, detect: null, showAdvanced: false, presets: [], tab: "form" },
+  jobs: [], jobSel: null, jobData: null, logNext: 0, logLines: [], logFilter: "",
+  results: [], resSel: null, resData: null, resCompare: [], resCmp: null,
+  cfg: { filter: "", section: "", changedOnly: false, profiles: null, data: null, profileDetail: null, profileSel: null },
+  res: { clamp: null, est: null, estForm: { docs: 100000000, avg_words: 55, measured_docs_per_s: 127, padding_efficiency: 1, peak: "" }, probe: null },
+  dist: { url: store.get("dist.url", "http://127.0.0.1:5200"), token: "", data: null, error: null },
+  timer: null,
+};
+const VIEWS = [["dashboard", "Dashboard"], ["run", "Run"], ["jobs", "Jobs"], ["results", "Results"], ["settings", "Settings"], ["profiles", "Profiles"], ["resources", "Resources"], ["distributed", "Distributed"], ["system", "System"], ["help", "Help"]];
+
+/* ============================== nav / routing ============================== */
+function renderNav() {
+  const nav = clear($("#nav"));
+  nav.appendChild(h("h1", null, "Memoria Hub", h("small", null, "ingest · benchmark · diagnose")));
+  const active = S.jobs.filter(j => ["running", "starting", "cancelling"].includes(j.status)).length;
+  for (const [id, label] of VIEWS) {
+    nav.appendChild(h("button", { class: S.view === id ? "on" : "", onclick: () => go(id) }, label,
+      id === "jobs" && active ? h("span", { class: "badge" }, active) : null));
+  }
+}
+function go(view) { S.view = view; location.hash = view; renderNav(); render(); }
+function render() {
+  const main = clear($("#main"));
+  const fn = { dashboard: viewDashboard, run: viewRun, jobs: viewJobs, results: viewResults, settings: viewSettings, profiles: viewProfiles, resources: viewResources, distributed: viewDistributed, system: viewSystem, help: viewHelp }[S.view];
+  fn(main);
+}
+
+/* ============================== shared widgets ============================== */
+function statusPill(status) {
+  const cls = { running: "run", starting: "run", cancelling: "warn", succeeded: "ok", failed: "bad", cancelled: "warn", lost: "bad" }[status] || "";
+  return h("span", { class: "pill " + cls }, status);
+}
+function progressBar(pct) { return h("div", { class: "bar" }, h("i", { style: { width: Math.max(0, Math.min(100, +pct || 0)) + "%" } })); }
+function kpi(label, value, sub) { return h("div", { class: "card" }, h("div", { class: "lbl" }, label), h("div", { class: "kpi" }, value, sub ? h("small", null, " " + sub) : null)); }
+function sortableTable(columns, rows, opts) {
+  opts = opts || {};
+  const state = { col: -1, asc: true, filter: "" };
+  const wrap = h("div");
+  const tbody = h("tbody");
+  const render = () => {
+    clear(tbody);
+    let data = rows.slice();
+    if (state.filter) { const f = state.filter.toLowerCase(); data = data.filter(r => r.some(c => String(c ?? "").toLowerCase().includes(f))); }
+    if (state.col >= 0) data.sort((a, b) => { const x = a[state.col], y = b[state.col]; const nx = typeof x === "number", ny = typeof y === "number"; if (nx && ny) return state.asc ? x - y : y - x; return state.asc ? String(x ?? "").localeCompare(String(y ?? "")) : String(y ?? "").localeCompare(String(x ?? "")); });
+    for (const r of data.slice(0, opts.limit || 500)) tbody.appendChild(h("tr", { class: opts.rowClass ? opts.rowClass(r) : "", onclick: opts.onrow ? () => opts.onrow(r) : null }, r.map(c => h("td", { class: typeof c === "number" ? "num" : "" }, typeof c === "number" ? (Number.isInteger(c) ? fmtInt(c) : fmtNum(c, 3)) : (c === null || c === undefined ? "–" : typeof c === "boolean" ? (c ? "✓" : "✗") : String(c))))));
+    counter.textContent = `${Math.min(data.length, opts.limit || 500)} of ${rows.length}`;
+  };
+  const counter = h("span", { class: "lbl" });
+  const head = h("tr", null, columns.map((c, i) => h("th", { onclick: () => { state.asc = state.col === i ? !state.asc : true; state.col = i; render(); } }, c)));
+  if (opts.filter !== false) wrap.appendChild(h("div", { class: "row", style: { marginBottom: "6px" } }, h("input", { type: "text", placeholder: "filter…", style: { maxWidth: "260px" }, oninput: e => { state.filter = e.target.value; render(); } }), counter));
+  wrap.appendChild(h("div", { class: "tablewrap" }, h("table", null, h("thead", null, head), tbody)));
+  render();
+  return wrap;
+}
+function sparkline(points, color, label) {
+  const c = h("canvas", { class: "spark", width: 600, height: 70 });
+  try {
+    const ctx = c.getContext && c.getContext("2d");
+    if (ctx && points.length > 1) {
+      const w = c.width, hgt = c.height, max = Math.max(...points, 1), min = Math.min(...points, 0);
+      ctx.clearRect(0, 0, w, hgt); ctx.strokeStyle = color || "#4f9dff"; ctx.lineWidth = 2; ctx.beginPath();
+      points.forEach((v, i) => { const x = i / (points.length - 1) * (w - 4) + 2, y = hgt - 4 - (v - min) / ((max - min) || 1) * (hgt - 8); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+      ctx.stroke();
+      ctx.fillStyle = "#8b98a8"; ctx.font = "11px sans-serif"; ctx.fillText(`${label || ""} max ${fmtNum(max)}  last ${fmtNum(points[points.length - 1])}`, 6, 12);
+    }
+  } catch (e) { /* canvas unavailable */ }
+  return c;
+}
+function stackedShares(shares) {
+  const entries = Object.entries(shares || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((s, [, v]) => s + v, 0) || 1;
+  return h("div", null,
+    h("div", { class: "stack" }, entries.map(([k, v], i) => h("i", { title: `${k} ${fmtNum(v, 0)}%`, style: { width: (v / total * 100) + "%", background: COLORS[i % COLORS.length] } }))),
+    h("div", { class: "legend" }, entries.map(([k, v], i) => h("span", null, h("i", { style: { background: COLORS[i % COLORS.length] } }), `${k} ${fmtNum(v, 0)}%`))));
+}
+function warnings(plan) {
+  if (!plan) return null;
+  return h("div", null, (plan.errors || []).map(e => h("div", { class: "warnbox error" }, "✗ " + e)),
+    (plan.warnings || []).map(w => h("div", { class: "warnbox" + (w.level === "error" ? " error" : "") }, (w.level === "error" ? "✗ " : "⚠ ") + (w.setting ? w.setting + ": " : "") + w.message)));
+}
+async function copyText(text) { try { await navigator.clipboard.writeText(text); toast("Copied"); } catch (e) { toast("Copy failed — select the text manually", true); } }
+
+/* ============================== file browser modal ============================== */
+function openBrowser(opts) {
+  const mode = opts.mode || "path";
+  let current = opts.start || "";
+  const list = h("div", { class: "list" });
+  const pathBox = h("input", { type: "text", value: current, onkeydown: e => { if (e.key === "Enter") load(e.target.value); } });
+  const places = h("div", { class: "row" });
+  const overlay = h("div", { class: "modal", onclick: e => { if (e.target === overlay) overlay.remove(); } },
+    h("div", { class: "card" },
+      h("div", { class: "row" }, h("b", null, opts.title || "Select"), h("span", { class: "sp" }), h("button", { class: "btn sm", onclick: () => overlay.remove() }, "✕")),
+      h("div", { class: "row", style: { marginTop: "8px" } }, h("button", { class: "btn sm", onclick: () => { if (parent) load(parent); } }, "↑ Up"), pathBox, h("button", { class: "btn sm", onclick: () => load(pathBox.value) }, "Go")),
+      places, list,
+      h("div", { class: "row" }, h("span", { class: "lbl" }, mode === "file" ? "Click a file" : mode === "dir" ? "Open a folder, then choose it" : "Choose a file or the current folder"), h("span", { class: "sp" }),
+        mode !== "file" ? h("button", { class: "btn pri", onclick: () => { opts.onpick(current); overlay.remove(); } }, "Choose this folder") : null)));
+  let parent = null;
+  async function load(path) {
+    try {
+      const d = await api("/api/fs/list?path=" + encodeURIComponent(path));
+      current = d.path; parent = d.parent; pathBox.value = d.path; clear(list);
+      if (!d.entries.length) list.appendChild(h("div", { class: "empty" }, "empty folder"));
+      for (const e of d.entries) {
+        list.appendChild(h("div", { class: "item", onclick: () => { if (e.dir) load(e.path); else if (mode !== "dir") { opts.onpick(e.path); overlay.remove(); } } },
+          h("span", null, e.dir ? "📁" : e.data ? "📄" : "▫️"), h("span", null, e.name), h("span", { class: "sz" }, e.dir ? "" : fmtBytes(e.size))));
+      }
+    } catch (err) { toast(err.message, true); }
+  }
+  document.body.appendChild(overlay);
+  api("/api/fs/places").then(p => { for (const pl of p.places) places.appendChild(h("button", { class: "btn sm", onclick: () => load(pl.path) }, pl.label.length > 28 ? "…" + pl.label.slice(-26) : pl.label)); });
+  load(current || (S.meta && S.meta.repo_root) || "/");
+}
+
+/* ============================== Dashboard ============================== */
+function viewDashboard(main) {
+  main.appendChild(h("h2", null, "Dashboard"));
+  main.appendChild(h("p", { class: "sub" }, "Everything Memoria can ingest, benchmark and diagnose — one place."));
+  const running = S.jobs.filter(j => ["running", "starting", "cancelling"].includes(j.status));
+  const sys = S.system;
+  main.appendChild(h("div", { class: "grid g4" },
+    kpi("Active jobs", running.length, `of ${S.meta ? S.meta.max_concurrent : "?"} slots`),
+    kpi("Adapters", S.adapters.length),
+    kpi("Settings profiles", S.profiles.length, S.activeProfiles.length ? "active: " + S.activeProfiles.join(", ") : "none active"),
+    kpi("Memory available", sys && sys.memory_available_mb ? fmtBytes(sys.memory_available_mb * 1048576) : "–", sys && sys.memory_total_mb ? "of " + fmtBytes(sys.memory_total_mb * 1048576) : "")));
+  main.appendChild(h("h3", null, "Running now"));
+  if (!running.length) main.appendChild(h("div", { class: "card empty" }, "No jobs running. Start one from Run."));
+  for (const j of running) {
+    const card = h("div", { class: "card click", style: { marginBottom: "8px" }, onclick: () => { S.jobSel = j.id; go("jobs"); } },
+      h("div", { class: "row" }, h("b", null, j.label), statusPill(j.status), h("span", { class: "sp" }), h("span", { class: "lbl" }, fmtDur(j.elapsed))),
+      progressBar(0));
+    main.appendChild(card);
+    api("/api/jobs/" + j.id).then(d => { const s = d.state || {}; const bar = card.querySelector(".bar > i"); if (bar) bar.style.width = (s.pct || 0) + "%";
+      card.appendChild(h("div", { class: "lbl" }, `${s.committed != null ? fmtInt(s.committed) + (s.total ? " / " + fmtInt(s.total) : "") : d.last_line || ""}${s.rate ? "  ·  " + fmtNum(s.rate) + " docs/s" : ""}${s.eta ? "  ·  ETA " + s.eta : ""}`)); }).catch(() => {});
+  }
+  main.appendChild(h("h3", null, "Recent jobs"));
+  const recent = S.jobs.filter(j => !running.includes(j)).slice(0, 8);
+  main.appendChild(recent.length ? sortableTable(["when", "job", "status", "elapsed"], recent.map(j => [fmtTime(j.created), j.label, j.status, fmtDur(j.elapsed)]), { filter: false, onrow: null }) : h("div", { class: "card empty" }, "Nothing yet."));
+  main.appendChild(h("h3", null, "Quick start"));
+  const quick = h("div", { class: "grid g3" });
+  for (const p of S.run.presets.slice(0, 6)) quick.appendChild(h("div", { class: "card click", onclick: () => { loadPreset(p); go("run"); } }, h("b", null, p.name), h("div", { class: "lbl" }, p.notes || p.adapter)));
+  main.appendChild(quick);
+}
+
+/* ============================== Run ============================== */
+function spec() { return S.byId[S.run.adapter] || null; }
+function selectAdapter(id, keepValues) {
+  S.run.adapter = id;
+  if (!keepValues) { S.run.values = {}; S.run.detect = null; }
+  schedulePreview(); render();
+}
+function loadPreset(p) {
+  S.run.adapter = p.adapter; S.run.values = Object.assign({}, p.values || {}); S.run.profiles = p.profiles === undefined ? null : p.profiles;
+  S.run.overrides = Object.assign({}, p.overrides || {}); store.set("overrides", S.run.overrides); schedulePreview();
+}
+let previewTimer = null;
+function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(doPreview, 250); }
+function cleanValues() { const v = {}; for (const [k, x] of Object.entries(S.run.values)) { if (x === "" || x === null || x === undefined) continue; v[k] = x; } return v; }
+function payload() { return { adapter: S.run.adapter, values: cleanValues(), profiles: S.run.profiles, overrides: S.run.overrides }; }
+async function doPreview() {
+  if (!S.run.adapter) return;
+  try { S.run.plan = await api("/api/preview", { method: "POST", body: payload() }); }
+  catch (e) { S.run.plan = { errors: [e.message], warnings: [], command: [], env: {}, shell: "" }; }
+  if (S.view === "run") renderPlanPanel();
+}
+async function detectPath(path, fieldKey) {
+  try {
+    const d = await api("/api/detect", { method: "POST", body: { path } });
+    S.run.detect = d;
+    if (S.view === "run") renderDetectBanner();
+  } catch (e) { toast(e.message, true); }
+}
+function fieldInput(f) {
+  const v = S.run.values[f.key];
+  const set = val => { S.run.values[f.key] = val; schedulePreview(); };
+  let input;
+  if (f.kind === "bool") input = h("label", { class: "row" }, h("input", { type: "checkbox", checked: v === true || v === "true", onchange: e => set(e.target.checked) }), h("span", null, f.label));
+  else if (f.kind === "choice") input = h("select", { onchange: e => set(e.target.value) }, [h("option", { value: "" }, f.default ? `default (${f.default})` : "—")].concat(f.choices.map(c => h("option", { value: c, selected: String(v) === String(c) }, c))));
+  else if (["file", "dir", "path"].includes(f.kind)) {
+    const box = h("input", { type: "text", value: v ?? "", placeholder: f.default ? String(f.default) : "", oninput: e => set(e.target.value), onchange: e => { if (f.dataset_input && e.target.value) detectPath(e.target.value, f.key); } });
+    input = h("div", { class: "row" }, h("div", { style: { flex: 1, minWidth: "180px" } }, box),
+      h("button", { class: "btn sm", onclick: () => openBrowser({ mode: f.kind, title: f.label, start: (v && v.includes("/")) ? v.substring(0, v.lastIndexOf("/")) : "", onpick: p => { S.run.values[f.key] = p; box.value = p; schedulePreview(); if (f.dataset_input) detectPath(p, f.key); } }) }, "Browse…"));
+  } else if (f.suggestions && f.suggestions.length) {
+    const listId = "dl-" + f.key;
+    input = h("div", null, h("input", { type: "text", list: listId, value: v ?? "", placeholder: f.default !== null && f.default !== undefined ? String(f.default) : "", oninput: e => set(e.target.value) }),
+      h("datalist", { id: listId }, f.suggestions.map(x => h("option", { value: x }))),
+      h("div", { class: "row", style: { marginTop: "4px" } }, f.suggestions.slice(0, 8).map(x => h("button", { class: "btn sm", onclick: () => { S.run.values[f.key] = x; schedulePreview(); render(); } }, x))));
+  } else input = h("input", { type: (f.kind === "int" || f.kind === "float") ? "number" : "text", step: f.kind === "float" ? "any" : null, value: v ?? "", placeholder: f.default !== null && f.default !== undefined ? String(f.default) : "", oninput: e => set(e.target.value) });
+  return h("div", { class: "field" + (f.required ? " req" : "") }, f.kind === "bool" ? null : h("label", null, f.label), input, f.help ? h("div", { class: "help" }, f.help) : null);
+}
+function renderDetectBanner() {
+  const box = $("#detect"); if (!box) return; clear(box);
+  const d = S.run.detect; if (!d || !d.candidates || !d.candidates.length) return;
+  box.appendChild(h("div", { class: "card", style: { marginBottom: "10px", borderColor: "var(--accent)" } },
+    h("div", { class: "lbl" }, "This looks like…"),
+    d.candidates.slice(0, 4).map(c => h("div", { class: "row", style: { marginTop: "4px" } }, h("b", null, (S.byId[c.adapter] || { title: c.adapter }).title), h("span", { class: "lbl" }, `${Math.round(c.confidence * 100)}% — ${c.reason}`), h("span", { class: "sp" }),
+      h("button", { class: "btn sm", onclick: () => { const fill = (d.autofill && d.autofill.adapter === c.adapter) ? d.autofill.values : {}; S.run.adapter = c.adapter; S.run.values = Object.assign({}, fill); schedulePreview(); render(); } }, "Use")))));
+}
+function settingsPanel() {
+  const wrap = h("div", { class: "card" });
+  wrap.appendChild(h("div", { class: "row" }, h("b", null, "Settings"), h("span", { class: "sp" }), h("button", { class: "btn sm", onclick: () => go("settings") }, "Open settings viewer")));
+  const sp = spec();
+  if (sp && !sp.settings_aware) { wrap.appendChild(h("div", { class: "lbl" }, "This tool does not read Memoria settings.")); return wrap; }
+  const auto = S.run.profiles === null;
+  wrap.appendChild(h("div", { class: "field", style: { marginTop: "8px" } }, h("label", null, "Profiles"),
+    h("label", { class: "row" }, h("input", { type: "checkbox", checked: auto, onchange: e => { S.run.profiles = e.target.checked ? null : []; schedulePreview(); render(); } }), h("span", null, "Automatic (bulk_ingest for large sources, otherwise your config.toml)")),
+    auto ? null : h("div", null, S.profiles.map(p => h("label", { class: "row" },
+      h("input", { type: "checkbox", checked: S.run.profiles.includes(p.name), onchange: e => { const s = new Set(S.run.profiles); e.target.checked ? s.add(p.name) : s.delete(p.name); S.run.profiles = S.profiles.map(x => x.name).filter(n => s.has(n)); schedulePreview(); } }),
+      h("span", null, p.name), h("span", { class: "lbl" }, p.description.slice(0, 70)))))));
+  const ov = S.run.overrides, keys = Object.keys(ov);
+  const adder = h("select", { onchange: e => { if (e.target.value) { ov[e.target.value] = defaultFor(e.target.value); store.set("overrides", ov); schedulePreview(); render(); } } },
+    [h("option", { value: "" }, "+ override a setting…")].concat(((S.schema && S.schema.fields) || []).filter(f => !(f.name in ov)).map(f => h("option", { value: f.name }, f.name))));
+  wrap.appendChild(h("div", { class: "field" }, h("label", null, `Overrides for this run (${keys.length}) → MEMORY_<NAME>`), adder));
+  for (const k of keys) wrap.appendChild(h("div", { class: "row", style: { marginBottom: "4px" } }, h("code", { style: { minWidth: "210px" } }, k),
+    h("input", { type: "text", value: typeof ov[k] === "object" ? JSON.stringify(ov[k]) : String(ov[k]), onchange: e => { ov[k] = e.target.value; store.set("overrides", ov); schedulePreview(); } }),
+    h("button", { class: "btn sm", onclick: () => { delete ov[k]; store.set("overrides", ov); schedulePreview(); render(); } }, "✕")));
+  return wrap;
+}
+function defaultFor(name) { const f = ((S.schema && S.schema.fields) || []).find(x => x.name === name); return f ? (f.default === null ? "none" : f.default) : ""; }
+function renderPlanPanel() {
+  const box = $("#plan"); if (!box) return; clear(box);
+  const p = S.run.plan; if (!p) { box.appendChild(h("div", { class: "empty" }, "Choose an adapter.")); return; }
+  box.appendChild(h("div", { class: "row" }, h("b", null, "Launch preview"), p.ok ? h("span", { class: "pill ok" }, "ready") : h("span", { class: "pill bad" }, "fix issues"), h("span", { class: "sp" }),
+    h("button", { class: "btn sm", disabled: !p.shell, onclick: () => copyText(p.shell) }, "Copy command")));
+  if (p.profiles !== null && p.profiles !== undefined) box.appendChild(h("div", { class: "row", style: { margin: "6px 0" } }, h("span", { class: "lbl" }, "profiles:"), (p.profiles.length ? p.profiles : ["(none)"]).map(n => h("span", { class: "pill vio" }, n)), h("span", { class: "lbl" }, p.profile_reason || "")));
+  else if (p.bulk_detected === false && S.run.adapter && ["massingest"].includes(S.run.adapter)) box.appendChild(h("div", { class: "lbl" }, "Source is below the bulk-ingestion size — no automatic profile."));
+  box.appendChild(warnings(p));
+  box.appendChild(h("pre", { style: { marginTop: "8px" } }, p.shell || "(incomplete)"));
+  const envKeys = Object.keys(p.env || {});
+  if (envKeys.length) box.appendChild(h("pre", { style: { marginTop: "6px" } }, envKeys.map(k => `${k}=${p.env[k]}`).join("\n")));
+  box.appendChild(h("div", { class: "row", style: { marginTop: "10px" } },
+    h("button", { class: "btn pri", disabled: !p.ok, onclick: startJob }, "▶ Start"),
+    h("button", { class: "btn", onclick: () => exportScript("bash") }, "Export bash"),
+    h("button", { class: "btn", onclick: () => exportScript("powershell") }, "PowerShell"),
+    h("button", { class: "btn", onclick: () => exportScript("python") }, "Python"),
+    h("button", { class: "btn", onclick: savePreset }, "Save preset")));
+  box.appendChild(h("div", { id: "scriptout" }));
+}
+async function exportScript(shell) {
+  try { const d = await api("/api/export", { method: "POST", body: Object.assign(payload(), { shell }) }); const out = clear($("#scriptout")); out.appendChild(h("div", { class: "row", style: { marginTop: "8px" } }, h("b", null, shell + " script"), h("span", { class: "sp" }), h("button", { class: "btn sm", onclick: () => copyText(d.script) }, "Copy"))); out.appendChild(h("pre", null, d.script)); }
+  catch (e) { toast(e.message, true); }
+}
+async function savePreset() {
+  const name = prompt("Preset name?"); if (!name) return;
+  try { await api("/api/presets", { method: "POST", body: Object.assign(payload(), { name }) }); toast("Preset saved"); S.run.presets = (await api("/api/presets")).presets; if (S.view === "run") render(); }
+  catch (e) { toast(e.message, true); }
+}
+async function startJob() {
+  try { const d = await api("/api/jobs", { method: "POST", body: payload() }); toast("Started " + d.job.label); S.jobSel = d.job.id; await refreshJobs(); go("jobs"); }
+  catch (e) { toast(e.message + (e.data && e.data.plan && e.data.plan.errors ? " — " + e.data.plan.errors.join("; ") : ""), true); }
+}
+function viewRun(main) {
+  main.appendChild(h("h2", null, "Run"));
+  main.appendChild(h("p", { class: "sub" }, "Pick an adapter, point it at a dataset file or folder, review the exact command, start."));
+  main.appendChild(h("div", { class: "row", style: { marginBottom: "12px" } }, h("label", { class: "lbl" }, "Preset"),
+    h("select", { style: { maxWidth: "340px" }, onchange: e => { const p = S.run.presets.find(x => x.name === e.target.value); if (p) { loadPreset(p); render(); } } },
+      [h("option", { value: "" }, "load a preset…")].concat(S.run.presets.map(p => h("option", { value: p.name }, (p.builtin ? "★ " : "") + p.name))))));
+  const cats = { ingest: "Ingest", benchmark: "Benchmarks", diagnostic: "Diagnostics", tool: "Tools" };
+  for (const [cat, title] of Object.entries(cats)) {
+    const items = S.adapters.filter(a => a.category === cat); if (!items.length) continue;
+    main.appendChild(h("h3", null, title));
+    main.appendChild(h("div", { class: "grid g4" }, items.map(a => h("div", { class: "card click" + (S.run.adapter === a.id ? " sel" : ""), onclick: () => selectAdapter(a.id) }, h("b", null, a.title), h("div", { class: "lbl" }, a.summary.slice(0, 96) + (a.summary.length > 96 ? "…" : ""))))));
+  }
+  const sp = spec();
+  if (!sp) { main.appendChild(h("div", { class: "card empty", style: { marginTop: "14px" } }, "Select an adapter above.")); return; }
+  const left = h("div"), right = h("div");
+  left.appendChild(h("h3", null, sp.title));
+  left.appendChild(h("div", { class: "lbl", style: { marginBottom: "8px" } }, sp.dataset_help));
+  left.appendChild(h("div", { id: "detect" }));
+  for (const g of sp.groups) {
+    const fields = sp.fields.filter(f => f.group === g && (S.run.showAdvanced || !f.advanced || (S.run.values[f.key] !== undefined && S.run.values[f.key] !== "")));
+    if (!fields.length) continue;
+    left.appendChild(h("div", { class: "card", style: { marginBottom: "10px" } }, h("div", { class: "lbl", style: { marginBottom: "6px", textTransform: "uppercase", letterSpacing: ".6px" } }, g), fields.map(fieldInput)));
+  }
+  if (sp.fields.some(f => f.advanced)) left.appendChild(h("label", { class: "row" }, h("input", { type: "checkbox", checked: S.run.showAdvanced, onchange: e => { S.run.showAdvanced = e.target.checked; render(); } }), h("span", null, "Show advanced options")));
+  right.appendChild(settingsPanel());
+  right.appendChild(h("div", { class: "card", id: "plan", style: { marginTop: "12px" } }));
+  main.appendChild(h("div", { class: "split", style: { marginTop: "6px" } }, left, right));
+  renderDetectBanner(); renderPlanPanel(); if (!S.run.plan) schedulePreview();
+}
+
+/* ============================== Jobs ============================== */
+async function refreshJobs() { try { S.jobs = (await api("/api/jobs")).jobs; } catch (e) { /* offline */ } renderNav(); }
+function viewJobs(main) {
+  main.appendChild(h("h2", null, "Jobs"));
+  main.appendChild(h("p", { class: "sub" }, "Live progress, throughput and where the time is going. Cancelling sends Ctrl-C so ingestion checkpoints and stays resumable."));
+  const list = h("div", { class: "grid", style: { alignContent: "start" } });
+  if (!S.jobs.length) list.appendChild(h("div", { class: "card empty" }, "No jobs yet."));
+  for (const j of S.jobs.slice(0, 60)) list.appendChild(h("div", { class: "card click" + (S.jobSel === j.id ? " sel" : ""), onclick: () => { S.jobSel = j.id; S.logNext = 0; S.logLines = []; S.jobData = null; render(); loadJob(); } },
+    h("div", { class: "row" }, h("b", null, j.label), h("span", { class: "sp" }), statusPill(j.status)), h("div", { class: "lbl" }, fmtTime(j.created) + " · " + fmtDur(j.elapsed))));
+  const detail = h("div", { id: "jobdetail" });
+  main.appendChild(h("div", { style: { display: "grid", gridTemplateColumns: "300px minmax(0,1fr)", gap: "14px" } }, list, detail));
+  if (S.jobSel) { renderJobDetail(); loadJob(); } else detail.appendChild(h("div", { class: "card empty" }, "Select a job."));
+}
+async function loadJob() {
+  if (!S.jobSel || S.view !== "jobs") return;
+  try {
+    S.jobData = await api("/api/jobs/" + S.jobSel);
+    const lg = await api(`/api/jobs/${S.jobSel}/log?since=${S.logNext}`);
+    if (lg.next < S.logNext) { S.logLines = []; }
+    S.logLines = S.logLines.concat(lg.lines).slice(-4000); S.logNext = lg.next;
+    renderJobDetail();
+  } catch (e) { /* job vanished */ }
+}
+function renderJobDetail() {
+  const box = $("#jobdetail"); if (!box || !S.jobData) return;
+  const d = S.jobData, j = d.job, s = d.state || {};
+  const prevLog = $("#log"); const stick = !prevLog || (prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 30);
+  clear(box);
+  const running = ["running", "starting", "cancelling"].includes(j.status);
+  box.appendChild(h("div", { class: "card" },
+    h("div", { class: "row" }, h("b", null, j.label), statusPill(j.status), h("span", { class: "sp" }), h("span", { class: "lbl" }, `elapsed ${fmtDur(j.elapsed)}${d.rss_mb ? " · RSS " + fmtBytes(d.rss_mb * 1048576) : ""}${j.returncode !== null && j.returncode !== undefined ? " · exit " + j.returncode : ""}`)),
+    progressBar(s.pct || 0),
+    h("div", { class: "row", style: { marginTop: "6px" } },
+      h("span", null, s.committed != null ? `${fmtInt(s.committed)}${s.total ? " / " + fmtInt(s.total) : ""}` : (s.done != null ? `${s.done}/${s.total}` : "")), s.pct != null ? h("b", null, fmtNum(s.pct, 2) + "%") : null,
+      s.eta ? h("span", { class: "lbl" }, "ETA " + s.eta) : null, h("span", { class: "sp" }),
+      running ? h("button", { class: "btn bad sm", onclick: async () => { try { await api(`/api/jobs/${j.id}/cancel`, { method: "POST", body: {} }); toast("Cancel requested (Ctrl-C sent)"); } catch (e) { toast(e.message, true); } } }, "Cancel") : null,
+      !running ? h("button", { class: "btn sm", onclick: () => { S.run.adapter = j.adapter; S.run.values = Object.assign({}, j.values); S.run.profiles = j.profiles === undefined ? null : j.profiles; S.run.overrides = Object.assign({}, j.overrides || {}); schedulePreview(); go("run"); } }, "Re-run…") : null,
+      !running ? h("button", { class: "btn bad sm", onclick: async () => { if (!confirm("Delete this job and its log?")) return; try { await api("/api/jobs/" + j.id, { method: "DELETE", body: {} }); S.jobSel = null; await refreshJobs(); render(); } catch (e) { toast(e.message, true); } } }, "Delete") : null)));
+  if (s.committed != null || s.rate || s.compute_rate != null) {
+    const kp = h("div", { class: "grid g4", style: { marginTop: "10px" } },
+      kpi("Throughput", fmtNum(s.rate), "docs/s"), kpi("ONNX embed", fmtNum(s.embed_rate), "docs/s"), kpi("Window", fmtNum(s.window_rate), "docs/s"),
+      kpi("DB hidden", s.db_hidden_pct != null ? fmtNum(s.db_hidden_pct, 0) + "%" : "–", "behind embed"),
+      kpi("Shards done", s.completed_shards != null ? fmtInt(s.completed_shards) : "–", s.shard_pct != null ? `current ${fmtNum(s.shard_pct, 1)}%` : ""),
+      kpi("SQLite", fmtInt(s.db_docs)), kpi("FAISS", fmtInt(s.faiss_docs)), kpi("FTS5", fmtInt(s.fts5_indexed)),
+      s.compute_rate != null ? kpi("Compute", fmtNum(s.compute_rate), (s.compute_unit || "GFLOP/s") + " executed") : null,
+      s.compute_rate != null ? kpi("Useful work", fmtNum(s.compute_useful), s.compute_unit || "GFLOP/s") : null,
+      s.padding_efficiency != null ? kpi("Padding efficiency", fmtNum(s.padding_efficiency, 0) + "%", "of executed work is useful") : null,
+      s.compute_utilisation != null ? kpi("Utilisation", fmtNum(s.compute_utilisation, 0) + "%", "of " + fmtNum(s.compute_peak, 0) + " peak") : null);
+    box.appendChild(kp);
+    const pts = (d.series || []).map(p => p.rate).filter(x => x != null);
+    box.appendChild(h("div", { class: "card", style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "Committed docs/sec over time"), sparkline(pts, "#4f9dff", "docs/s")));
+    if (s.main_thread && Object.keys(s.main_thread).length) box.appendChild(h("div", { class: "card", style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "Where main-thread time goes (latest window)"), stackedShares(s.main_thread)));
+  }
+  if (s.critical_path && s.critical_path.rows) box.appendChild(h("div", { class: "card", style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "Final critical path"), sortableTable(["stage", "seconds", "wall %", "ms/batch"], s.critical_path.rows.map(r => [r.stage, +r.seconds.toFixed(2), +r.wall_pct.toFixed(1), +r.ms_per_batch.toFixed(2)]).concat([["unaccounted", +s.critical_path.unaccounted_s.toFixed(2), +s.critical_path.unaccounted_pct.toFixed(1), null]]), { filter: false })));
+  if (d.metrics && Object.keys(d.metrics).length) box.appendChild(h("div", { class: "card", style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "Metrics seen in output"), h("div", { class: "row" }, Object.entries(d.metrics).map(([k, v]) => h("span", { class: "pill ok" }, `${k} ${v}`)))));
+  box.appendChild(h("h3", null, "Command"));
+  box.appendChild(h("pre", null, j.command.join(" ") + (Object.keys(j.env || {}).length ? "\n# env: " + Object.entries(j.env).map(([k, v]) => `${k}=${v}`).join(" ") : "")));
+  box.appendChild(h("div", { class: "row" }, h("h3", { style: { margin: "14px 0 6px" } }, "Log"), h("span", { class: "sp" }), h("input", { type: "text", placeholder: "search log…", style: { maxWidth: "220px" }, value: S.logFilter, oninput: e => { S.logFilter = e.target.value; renderLogOnly(); } })));
+  box.appendChild(h("pre", { id: "log" }));
+  renderLogOnly(stick);
+}
+function renderLogOnly(stick) {
+  const el = $("#log"); if (!el) return;
+  const f = S.logFilter.toLowerCase();
+  const lines = f ? S.logLines.filter(l => l.toLowerCase().includes(f)) : S.logLines;
+  el.textContent = lines.join("\n");
+  if (stick !== false) el.scrollTop = el.scrollHeight;
+}
+
+/* ============================== Results ============================== */
+async function loadResults() { try { S.results = (await api("/api/results")).results; } catch (e) { S.results = []; } if (S.view === "results") render(); }
+async function openResult(path) { try { S.resData = await api("/api/results/summary?path=" + encodeURIComponent(path)); S.resSel = path; S.resCmp = null; if (S.view === "results") render(); } catch (e) { toast(e.message, true); } }
+async function compareResults() {
+  if (S.resCompare.length !== 2) return toast("Tick exactly two result files to compare", true);
+  try { S.resCmp = await api(`/api/results/compare?a=${encodeURIComponent(S.resCompare[0])}&b=${encodeURIComponent(S.resCompare[1])}`); S.resData = null; render(); } catch (e) { toast(e.message, true); }
+}
+function viewResults(main) {
+  main.appendChild(h("h2", null, "Results"));
+  main.appendChild(h("p", { class: "sub" }, "Per-question-type recall, which retriever placed the top hit, per-source timing, ranked-retrieval per-query tables — and a regression check between any two runs."));
+  const list = h("div", { class: "grid", style: { alignContent: "start" } });
+  list.appendChild(h("div", { class: "row" }, h("button", { class: "btn sm", onclick: loadResults }, "↻ Refresh"), h("button", { class: "btn sm pri", onclick: compareResults }, "Compare ticked"),
+    h("button", { class: "btn sm", onclick: () => { const p = prompt("Open a result file by path:"); if (p) openResult(p); } }, "Open path…")));
+  if (!S.results.length) list.appendChild(h("div", { class: "card empty" }, "No result files found. Run a benchmark, or open a file by path."));
+  for (const r of S.results.slice(0, 80)) list.appendChild(h("div", { class: "card click" + (S.resSel === r.path ? " sel" : "") },
+    h("div", { class: "row" }, h("input", { type: "checkbox", checked: S.resCompare.includes(r.path), onclick: e => e.stopPropagation(), onchange: e => { const s = new Set(S.resCompare); e.target.checked ? s.add(r.path) : s.delete(r.path); S.resCompare = Array.from(s).slice(-2); render(); } }),
+      h("b", { onclick: () => openResult(r.path), style: { cursor: "pointer", wordBreak: "break-all" } }, r.name)), h("div", { class: "lbl" }, fmtTime(r.mtime) + " · " + fmtBytes(r.size))));
+  const detail = h("div");
+  main.appendChild(h("div", { style: { display: "grid", gridTemplateColumns: "320px minmax(0,1fr)", gap: "14px" } }, list, detail));
+  if (S.resCmp) {
+    const c = S.resCmp;
+    detail.appendChild(h("div", { class: "card" }, h("b", null, `${c.a}  →  ${c.b}`), h("div", { class: "lbl" }, c.regressions.length ? `${c.regressions.length} regression(s): ${c.regressions.join(", ")}` : "No metric regressed.")));
+    detail.appendChild(h("div", { style: { marginTop: "10px" } }, sortableTable(["metric", "A", "B", "delta", "pct %"], c.rows.map(r => [r.metric, r.a, r.b, r.delta, r.pct]), { rowClass: r => (r[3] !== null && r[3] < 0) ? "hl" : "" })));
+  } else if (S.resData) {
+    const d = S.resData;
+    detail.appendChild(h("div", { class: "card" }, h("b", null, d.name), " ", h("span", { class: "pill vio" }, d.kind), h("div", { class: "lbl" }, fmtBytes(d.size) + " · " + fmtTime(d.mtime))));
+    const hl = Object.entries(d.headline || {});
+    if (hl.length) detail.appendChild(h("div", { class: "grid g4", style: { marginTop: "10px" } }, hl.slice(0, 16).map(([k, v]) => kpi(k, typeof v === "number" ? (Number.isInteger(v) ? fmtInt(v) : fmtNum(v, 3)) : String(v)))));
+    for (const t of d.tables || []) { detail.appendChild(h("h3", null, t.title + (t.truncated ? ` (first ${t.rows.length} of ${t.total_rows})` : ""))); detail.appendChild(sortableTable(t.columns, t.rows)); }
+    if (d.meta && Object.keys(d.meta).length) { detail.appendChild(h("h3", null, "Metadata")); detail.appendChild(h("pre", null, Object.entries(d.meta).map(([k, v]) => `${k}: ${v}`).join("\n"))); }
+  } else detail.appendChild(h("div", { class: "card empty" }, "Select a result to inspect, or tick two to compare."));
+}
+
+/* ============================== Settings ============================== */
+async function loadEffective() {
+  try { S.cfg.data = await api("/api/config/effective", { method: "POST", body: { profiles: S.cfg.profiles, overrides: S.run.overrides } }); } catch (e) { toast(e.message, true); }
+  if (S.view === "settings") render();
+}
+function viewSettings(main) {
+  main.appendChild(h("h2", null, "Settings"));
+  main.appendChild(h("p", { class: "sub" }, "Every setting with its effective value and where it came from: default → config.toml → profiles → environment → this hub's per-run overrides. Edits become per-run overrides; config.toml is never modified."));
+  if (!S.cfg.data) { main.appendChild(h("div", { class: "card empty" }, "Loading…")); loadEffective(); return; }
+  const d = S.cfg.data;
+  const sections = S.schema ? S.schema.sections : [];
+  main.appendChild(h("div", { class: "row", style: { marginBottom: "10px" } },
+    h("input", { type: "text", placeholder: "search settings (name, value, notes)…", style: { maxWidth: "320px" }, value: S.cfg.filter, oninput: e => { S.cfg.filter = e.target.value; renderSettingsTable(); } }),
+    h("select", { style: { maxWidth: "240px" }, onchange: e => { S.cfg.section = e.target.value; renderSettingsTable(); } }, [h("option", { value: "" }, "all sections")].concat(sections.map(s => h("option", { value: s, selected: S.cfg.section === s }, s || "(general)")))),
+    h("label", { class: "row" }, h("input", { type: "checkbox", checked: S.cfg.changedOnly, onchange: e => { S.cfg.changedOnly = e.target.checked; renderSettingsTable(); } }), h("span", null, "changed only")),
+    h("span", { class: "lbl" }, "view as profiles:"),
+    S.profiles.map(p => h("label", { class: "row" }, h("input", { type: "checkbox", checked: (S.cfg.profiles || []).includes(p.name), onchange: e => { const s = new Set(S.cfg.profiles || []); e.target.checked ? s.add(p.name) : s.delete(p.name); S.cfg.profiles = S.profiles.map(x => x.name).filter(n => s.has(n)); loadEffective(); } }), h("span", null, p.name))),
+    h("button", { class: "btn sm", onclick: () => { S.cfg.profiles = null; loadEffective(); } }, "reset view")));
+  main.appendChild(h("div", { class: "lbl", style: { marginBottom: "6px" } }, `${d.changed} of ${d.settings.length} differ from defaults · profiles in view: ${d.profiles.join(", ") || "none"} · per-run overrides: ${Object.keys(S.run.overrides).length}`));
+  main.appendChild(h("div", { id: "settbl" }));
+  main.appendChild(h("div", { class: "row", style: { marginTop: "12px" } }, h("button", { class: "btn", onclick: async () => { try { const t = await api("/api/config/snippet", { method: "POST", body: { overrides: S.run.overrides, profiles: S.cfg.profiles } }); copyText(t.toml); } catch (e) { toast(e.message, true); } } }, "Copy overrides as config.toml snippet"),
+    h("button", { class: "btn", onclick: () => { S.run.overrides = {}; store.set("overrides", {}); loadEffective(); toast("Overrides cleared"); } }, "Clear all overrides")));
+  renderSettingsTable();
+}
+function renderSettingsTable() {
+  const box = $("#settbl"); if (!box || !S.cfg.data) return; clear(box);
+  const f = S.cfg.filter.toLowerCase();
+  let rows = S.cfg.data.settings.filter(s => (!S.cfg.changedOnly || s.changed) && (!S.cfg.section || s.section === S.cfg.section) && (!f || s.name.toLowerCase().includes(f) || String(JSON.stringify(s.value)).toLowerCase().includes(f) || (s.doc || "").toLowerCase().includes(f)));
+  const table = h("table", null, h("thead", null, h("tr", null, ["Setting", "Effective value", "Default", "Source", ""].map(c => h("th", null, c)))));
+  const tb = h("tbody"); let last = null;
+  for (const s of rows.slice(0, 600)) {
+    if (s.section !== last) { last = s.section; tb.appendChild(h("tr", null, h("td", { colspan: 5, style: { background: "var(--panel2)", color: "var(--dim)", fontWeight: 600 } }, s.section || "(general)"))); }
+    const ov = s.name in S.run.overrides;
+    tb.appendChild(h("tr", null, h("td", null, h("code", null, s.name), s.doc ? h("div", { class: "lbl" }, s.doc.slice(0, 140)) : null),
+      h("td", null, h("code", { class: s.changed ? "src-env" : "" }, JSON.stringify(s.value))), h("td", null, h("code", { class: "src-default" }, JSON.stringify(s.default))),
+      h("td", null, h("span", { class: "src-" + (ov ? "override" : s.source.replace(":", "-")) }, ov ? "hub override" : s.source)),
+      h("td", null, h("button", { class: "btn sm", onclick: () => { S.run.overrides[s.name] = s.value === null ? "none" : s.value; store.set("overrides", S.run.overrides); toast(`Override added: ${s.name} (edit it on the Run tab)`); renderSettingsTable(); } }, ov ? "✓" : "override"))));
+  }
+  table.appendChild(tb); box.appendChild(h("div", { class: "tablewrap", style: { maxHeight: "70vh" } }, table));
+  if (rows.length > 600) box.appendChild(h("div", { class: "lbl" }, `showing first 600 of ${rows.length}; refine the search`));
+}
+
+/* ============================== Profiles ============================== */
+async function openProfile(name) { try { S.cfg.profileDetail = await api("/api/config/profile/" + name); S.cfg.profileSel = name; if (S.view === "profiles") render(); } catch (e) { toast(e.message, true); } }
+function viewProfiles(main) {
+  main.appendChild(h("h2", null, "Config profiles"));
+  main.appendChild(h("p", { class: "sub" }, "Profiles from config_profiles/. The bulk_ingest profile is applied automatically to large ingestions unless you choose otherwise."));
+  const list = h("div", { class: "grid", style: { alignContent: "start" } });
+  for (const p of S.profiles) list.appendChild(h("div", { class: "card click" + (S.cfg.profileSel === p.name ? " sel" : ""), onclick: () => openProfile(p.name) },
+    h("div", { class: "row" }, h("b", null, p.name), p.name === "bulk_ingest" ? h("span", { class: "pill vio" }, "default for large sources") : null, S.activeProfiles.includes(p.name) ? h("span", { class: "pill ok" }, "active") : null, p.problems.length ? h("span", { class: "pill bad" }, p.problems.length + " problem(s)") : null),
+    h("div", { class: "lbl" }, `${Object.keys(p.settings).length} settings`), h("div", { class: "lbl" }, p.description)));
+  const detail = h("div");
+  main.appendChild(h("div", { style: { display: "grid", gridTemplateColumns: "340px minmax(0,1fr)", gap: "14px" } }, list, detail));
+  const d = S.cfg.profileDetail;
+  if (!d) { detail.appendChild(h("div", { class: "card empty" }, "Select a profile to see exactly what it changes.")); return; }
+  detail.appendChild(h("div", { class: "card" }, h("b", null, d.profile.name), h("div", { class: "lbl" }, d.profile.description), d.profile.problems.map(p => h("div", { class: "warnbox error" }, p)),
+    h("div", { class: "row", style: { marginTop: "8px" } }, h("button", { class: "btn sm", onclick: () => { S.run.profiles = [d.profile.name]; toast("Next run will use " + d.profile.name); } }, "Use in next run"), h("button", { class: "btn sm", onclick: () => { S.cfg.profiles = [d.profile.name]; S.cfg.data = null; go("settings"); } }, "View effective settings"))));
+  detail.appendChild(h("h3", null, "Changes vs defaults (* = differs)"));
+  detail.appendChild(sortableTable(["", "setting", "profile value", "default"], d.diff.map(r => [r.changed ? "*" : "", r.name + (r.known ? "" : "  (unknown!)"), JSON.stringify(r.profile_value), JSON.stringify(r.default)])));
+}
+
+/* ============================== System / Help ============================== */
+function viewSystem(main) {
+  main.appendChild(h("h2", null, "System"));
+  main.appendChild(h("p", { class: "sub" }, "What this machine can do — and what would make a long run fail hours in."));
+  const s = S.system; if (!s) { main.appendChild(h("div", { class: "card empty" }, "Loading…")); return; }
+  main.appendChild(h("div", { class: "grid g4" }, kpi("Python", s.python), kpi("CPUs", s.cpus), kpi("RAM available", s.memory_available_mb ? fmtBytes(s.memory_available_mb * 1048576) : "–", s.memory_total_mb ? "of " + fmtBytes(s.memory_total_mb * 1048576) : ""), kpi("Memoria", s.memoria_version || "–")));
+  main.appendChild(h("h3", null, "Dependencies"));
+  main.appendChild(h("div", { class: "row" }, Object.entries(s.dependencies).map(([k, v]) => h("span", { class: "pill " + (v ? "ok" : "bad") }, (v ? "✓ " : "✗ ") + k))));
+  main.appendChild(h("h3", null, "Disk"));
+  main.appendChild(sortableTable(["path", "free GB", "total GB"], s.disk.map(d => [d.path, d.free_gb, d.total_gb]), { filter: false }));
+  main.appendChild(h("div", { class: "lbl", style: { marginTop: "10px" } }, "Machine-specific checks (ONNX model paths, sqlite-zstd library, large-ingestion requirements) appear in the launch preview on the Run tab, evaluated against the settings that run will actually use."));
+  main.appendChild(h("h3", null, "Hub"));
+  main.appendChild(h("pre", null, JSON.stringify(S.meta, null, 2)));
+}
+function viewHelp(main) {
+  main.appendChild(h("h2", null, "Help & scripting"));
+  main.appendChild(h("p", { class: "sub" }, "Everything in this GUI is also a script."));
+  main.appendChild(h("pre", null, [
+    "python -m hub serve                         # this control center",
+    "python -m hub list -v                       # adapters + the inputs they take",
+    "python -m hub detect /path/to/dataset       # which adapter fits?",
+    "python -m hub run massingest --set source=/data/corpus.jsonl.gz",
+    "python -m hub run longmemeval --set dataset=longmemeval_s_cleaned.json --dry-run",
+    "python -m hub export massingest --set source=... --shell bash > run_ingest.sh",
+    "python -m hub config show --changed          # effective settings",
+    "python -m hub results compare old.json new.json",
+    "python -m hub doctor                         # environment + settings preflight",
+    "python -m hub clamp --profile bulk_ingest    # the memory clamp a run would use + live memory",
+    "python -m perf estimate --docs 100000000 --measured-docs-per-s 127   # FLOPs/GOPS projection",
+    "python -m distributed worker --coordinator http://HOST:5200 --token SECRET   # on every extra computer",
+    "python benchmark/benchmark_analyzer.py result.json --explain 20   # LongMemEval / CUAD analysis",
+    "",
+    "python -m massingest inspect --source corpus.jsonl.gz --count",
+    "python -m massingest ingest  --source corpus.jsonl.gz --dataset mycorpus",
+  ].join("\n")));
+  main.appendChild(h("h3", null, "Notes"));
+  main.appendChild(h("div", { class: "card" }, h("ul", null,
+    h("li", null, "Large ingestions automatically use the bulk_ingest settings profile (override on the Run tab, or pass --config-profile / --no-default-profile)."),
+    h("li", null, "Cancel sends Ctrl-C; ingestion checkpoints at a batch boundary and resumes where it stopped."),
+    h("li", null, "Overrides are per run (MEMORY_<SETTING> environment variables); config.toml is never edited."),
+    h("li", null, "The hub only listens on 127.0.0.1 unless you pass --host and --token."))));
+}
+
+
+/* ============================== Resources (memory clamp + compute) ============================== */
+async function loadClamp() {
+  try { S.res.clamp = await api("/api/clamp", { method: "POST", body: { profiles: S.run.profiles, overrides: S.run.overrides } }); } catch (e) { S.res.clamp = { error: e.message }; }
+  if (S.view === "resources") renderClampCard();
+}
+function renderClampCard() {
+  const box = $("#clampcard"); if (!box) return; clear(box);
+  const c = S.res.clamp;
+  if (!c) { box.appendChild(h("div", { class: "empty" }, "Loading…")); return; }
+  if (c.error) { box.appendChild(h("div", { class: "warnbox error" }, c.error)); return; }
+  const avail = c.unconstrained ? "unconstrained" : (c.available_mib == null ? "unknown" : fmtBytes(c.available_mib * 1048576));
+  const ratio = (c.available_mib != null && c.reserve_mib) ? Math.min(100, c.available_mib * 100 / (c.reserve_mib * 2)) : 100;
+  box.appendChild(h("div", { class: "row" }, h("b", null, "Memory clamp"), c.active ? h("span", { class: "pill ok" }, "active") : h("span", { class: "pill warn" }, "inactive"),
+    h("span", { class: "pill vio" }, c.strategy), c.below_reserve ? h("span", { class: "pill bad" }, "below reserve") : null, h("span", { class: "sp" }),
+    h("button", { class: "btn sm", onclick: () => { S.cfg.filter = "MEMCLAMP"; S.cfg.data = null; go("settings"); } }, "Edit clamp settings")));
+  box.appendChild(h("div", { class: "lbl", style: { margin: "4px 0 8px" } }, c.strategy_description + (c.adapter ? "  ·  adapter: " + c.adapter : "")));
+  box.appendChild(h("div", { class: "grid g4" },
+    kpi("Available", avail), kpi("Reserve", c.reserve_mib ? fmtBytes(c.reserve_mib * 1048576) : "off"),
+    kpi("Process RSS", c.process_rss_mib ? fmtBytes(c.process_rss_mib * 1048576) : "–", "hub process"),
+    kpi("System RAM", c.system && c.system.total_mib ? fmtBytes(c.system.total_mib * 1048576) : "–", c.cgroup && c.cgroup.limit ? "cgroup limit " + fmtBytes(c.cgroup.limit * 1048576) : "")));
+  if (c.reserve_mib && !c.unconstrained) {
+    box.appendChild(h("div", { style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "free memory vs reserve (marker = reserve)"),
+      h("div", { class: "bar", style: { position: "relative" } }, h("i", { style: { width: ratio + "%", background: c.below_reserve ? "var(--bad)" : "var(--ok)" } }), h("span", { style: { position: "absolute", left: "50%", top: "-2px", width: "2px", height: "14px", background: "var(--text)" } }))));
+  }
+  const p = c.policy || {};
+  box.appendChild(h("pre", { style: { marginTop: "10px" } }, [
+    `on_low=${p.on_low}  wait=${p.wait_seconds}s  poll=${p.poll_seconds}s  trim_after_release=${p.trim_after_release}`,
+    `reserve=${p.reserve_mib || "auto"} (legacy DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB=${p.legacy_reserve_mib})  batch_reserve=${p.batch_reserve_mib || "off"}  rss_cap=${p.rss_cap_mib || "off"}`,
+    `overrides: ${Object.keys(p.adapter_overrides || {}).length ? JSON.stringify(p.adapter_overrides) : "none"}`,
+    `this process: checks=${c.stats.checks} low=${c.stats.low} waits=${c.stats.waits} releases=${c.stats.releases}`].join("\n")));
+  box.appendChild(h("div", { class: "row", style: { marginTop: "8px" } }, h("span", { class: "lbl" }, "strategies:"), Object.entries(c.strategies || {}).map(([k, v]) => h("span", { class: "pill " + (v === "plugin" ? "vio" : "") }, k + (v === "plugin" ? " (plugin)" : "")))));
+}
+async function runEstimate() {
+  const f = S.res.estForm;
+  try { S.res.est = await api("/api/perf/estimate", { method: "POST", body: { docs: +f.docs, avg_words: +f.avg_words, measured_docs_per_s: f.measured_docs_per_s ? +f.measured_docs_per_s : null, padding_efficiency: +f.padding_efficiency || 1, peak: f.peak ? +f.peak : null, profiles: S.run.profiles, overrides: S.run.overrides } }); }
+  catch (e) { S.res.est = { error: e.message }; }
+  renderEstimate();
+}
+function renderEstimate() {
+  const box = $("#estout"); if (!box) return; clear(box);
+  const r = S.res.est; if (!r) return;
+  if (r.error) { box.appendChild(h("div", { class: "warnbox error" }, r.error)); return; }
+  const e = r.estimate, u = r.unit === "GOPS" ? "GOPS" : "GFLOP/s", op = r.unit === "GOPS" ? "GOP" : "GFLOP";
+  box.appendChild(h("div", { class: "grid g4", style: { marginTop: "10px" } },
+    kpi("Per document", fmtNum(e.gflop_per_doc, 3), op), kpi("Tokens / doc", fmtInt(e.tokens_per_doc)),
+    kpi("Total (useful)", fmtNum(e.total_pflop, 2), "P" + (r.unit === "GOPS" ? "OP" : "FLOP")), kpi("Total (executed)", fmtNum(e.total_pflop_executed, 2), "incl. padding"),
+    e.implied_gflops != null ? kpi("Sustained", fmtNum(e.implied_gflops, 1), u) : null,
+    e.utilisation != null ? kpi("Utilisation", fmtNum(e.utilisation * 100, 0) + "%", "of " + fmtNum(r.peak, 0) + " peak") : null,
+    e.eta_seconds_at_measured != null ? kpi("ETA at measured rate", fmtDur(e.eta_seconds_at_measured)) : null,
+    e.eta_seconds_at_peak != null ? kpi("ETA at peak", fmtDur(e.eta_seconds_at_peak)) : null));
+  const q = r.query;
+  box.appendChild(h("div", { class: "lbl", style: { marginTop: "8px" } }, `Model ${r.model.name}: ${fmtNum(r.model.parameters / 1e6, 1)}M params · backend ${r.backend}${r.onnx_model ? " (" + r.onnx_model + ")" : ""} → counted as ${u}.  One query: encode ${fmtNum(q.encode_flops / 1e6, 1)} M + ${q.index.kind} search ${fmtNum(q.search_ops / 1e6, 1)} M ops (${fmtNum(q.search_share * 100, 0)}% search).`));
+}
+function viewResources(main) {
+  main.appendChild(h("h2", null, "Resources"));
+  main.appendChild(h("p", { class: "sub" }, "The memory clamp that keeps long ingestion runs inside RAM, and the FLOPs / GOPS accounting that says how hard the machine is really working. Both follow the settings and profiles chosen on the Run tab."));
+  main.appendChild(h("div", { class: "card", id: "clampcard" }));
+  main.appendChild(h("h3", null, "Compute estimator (FLOPs / GOPS)"));
+  const f = S.res.estForm;
+  const input = (key, label, step) => h("div", { class: "field" }, h("label", null, label), h("input", { type: "number", step: step || "any", value: f[key] ?? "", oninput: e => { f[key] = e.target.value; } }));
+  main.appendChild(h("div", { class: "card" },
+    h("div", { class: "row", style: { marginBottom: "8px" } }, h("span", { class: "lbl" }, "presets:"),
+      h("button", { class: "btn sm", onclick: () => { f.docs = 100000000; f.avg_words = 55; render(); } }, "Very large (100M docs)"),
+      h("button", { class: "btn sm", onclick: () => { f.docs = 8841823; f.avg_words = 56; render(); } }, "Large (8.84M docs)")),
+    h("div", { class: "grid g4" }, input("docs", "Documents"), input("avg_words", "Average words per document"), input("measured_docs_per_s", "Measured docs/sec (optional)"),
+      input("padding_efficiency", "Padding efficiency 0-1 (from a run)", "0.01"), input("peak", "Machine peak GFLOP/s or GOPS (optional)")),
+    h("div", { class: "row" }, h("button", { class: "btn pri", onclick: runEstimate }, "Estimate"),
+      h("button", { class: "btn", onclick: async () => { try { S.res.probe = await api("/api/perf/probe?seconds=0.6"); f.peak = Math.round(S.res.probe.gflops); toast(`numpy sgemm: ${fmtNum(S.res.probe.gflops, 0)} GFLOP/s (used as peak)`); render(); } catch (e) { toast(e.message, true); } } }, "Probe this machine"),
+      S.res.probe ? h("span", { class: "lbl" }, `${fmtNum(S.res.probe.gflops, 0)} GFLOP/s measured (${S.res.probe.method}) — integer GOPS peaks are not probed; enter PERF_PEAK_GOPS yourself`) : null),
+    h("div", { id: "estout" })));
+  renderClampCard(); renderEstimate(); loadClamp();
+}
+
+/* ============================== Distributed ============================== */
+async function loadDist() {
+  try {
+    const d = await api("/api/distributed/status", { method: "POST", body: { url: S.dist.url, token: S.dist.token || undefined } });
+    S.dist.data = d.ok ? d.status : null; S.dist.error = d.ok ? null : d.error;
+  } catch (e) { S.dist.data = null; S.dist.error = e.message; }
+  if (S.view === "distributed") renderDistStatus();
+}
+function workerCommand() { return `python -m distributed worker --coordinator ${S.dist.url}${S.dist.token ? " --token " + S.dist.token : ""}`; }
+function renderDistStatus() {
+  const box = $("#diststatus"); if (!box) return; clear(box);
+  if (S.dist.error) { box.appendChild(h("div", { class: "warnbox" }, "Not connected: " + S.dist.error + " — start an ingestion with DIST_ENABLED = true (or `hub run … --override DIST_ENABLED=true`).")); return; }
+  const d = S.dist.data; if (!d) { box.appendChild(h("div", { class: "empty" }, "Connecting…")); return; }
+  const ready = d.workers.filter(w => w.ready && w.id !== "local").length;
+  box.appendChild(h("div", { class: "grid g4" }, kpi("Remote workers ready", ready), kpi("Queued chunks", d.queued), kpi("Chunks completed", fmtInt(d.counters.completed)),
+    kpi("Requeued / failed", `${d.counters.requeued} / ${d.counters.failed}`, `lease ${d.lease_seconds}s`),
+    kpi("Rejected workers", d.counters.rejected_workers), kpi("Rejected results", d.counters.rejected_results), kpi("Expired leases", d.counters.lease_expired), kpi("Dimension", d.dim || "–")));
+  box.appendChild(h("h3", null, "Workers"));
+  box.appendChild(sortableTable(["worker", "state", "docs", "docs/s", "chunks", "failures", "idle s", "host"],
+    d.workers.map(w => [w.name, w.ready ? "ready" : (w.rejected ? "REJECTED: " + w.rejected : "not ready"), w.docs, w.docs_per_s, w.chunks, w.failures, w.idle_s, (w.info && w.info.host) || ""]), { filter: false }));
+}
+function viewDistributed(main) {
+  main.appendChild(h("h2", null, "Distributed"));
+  main.appendChild(h("p", { class: "sub" }, "Spread embedding over several computers. The ingestion process is the coordinator; every other computer runs a worker that dials in. Only the coordinator touches the database, and results are reassembled in order, so checkpoints behave exactly as before."));
+  main.appendChild(h("div", { class: "split" },
+    h("div", { class: "card" }, h("b", null, "Coordinator"),
+      h("div", { class: "field", style: { marginTop: "8px" } }, h("label", null, "Coordinator URL"), h("input", { type: "text", value: S.dist.url, oninput: e => { S.dist.url = e.target.value.trim(); store.set("dist.url", S.dist.url); } })),
+      h("div", { class: "field" }, h("label", null, "Token (DIST_TOKEN; kept in memory only)"), h("input", { type: "text", value: S.dist.token, oninput: e => { S.dist.token = e.target.value; } })),
+      h("div", { class: "row" }, h("button", { class: "btn pri", onclick: loadDist }, "Refresh"), h("button", { class: "btn", onclick: () => { S.cfg.filter = "DIST_"; S.cfg.data = null; go("settings"); } }, "Edit DIST_* settings"))),
+    h("div", { class: "card" }, h("b", null, "Add a computer"),
+      h("div", { class: "lbl", style: { margin: "6px 0" } }, "On the other machine (same Memoria checkout, model files and profile), run:"),
+      h("pre", { id: "wcmd" }, workerCommand()),
+      h("div", { class: "row", style: { marginTop: "8px" } }, h("button", { class: "btn sm", onclick: () => copyText(workerCommand()) }, "Copy"),
+        h("button", { class: "btn sm", onclick: () => { S.run.adapter = "distributed_worker"; S.run.values = { coordinator: S.dist.url, token: S.dist.token }; S.run.profiles = null; schedulePreview(); go("run"); } }, "Start a worker on THIS machine…"),
+        h("button", { class: "btn sm", onclick: () => { S.run.adapter = "distributed_selftest"; S.run.values = {}; schedulePreview(); go("run"); } }, "Self-test…")),
+      h("div", { class: "lbl", style: { marginTop: "8px" } }, "Workers must reproduce the coordinator's probe vectors (same model and numerics) before they receive work. Use a trusted LAN/VPN or an SSH tunnel; non-loopback binds require DIST_TOKEN."))));
+  main.appendChild(h("div", { id: "diststatus", style: { marginTop: "12px" } }));
+  renderDistStatus(); loadDist();
+}
+
+/* ============================== boot ============================== */
+async function poll() {
+  await refreshJobs();
+  if (S.view === "jobs") loadJob();
+  else if (S.view === "dashboard") render();
+  else if (S.view === "resources") loadClamp();
+  else if (S.view === "distributed") loadDist();
+}
+async function boot() {
+  try {
+    const [meta, adapters, profiles, schema, system, presets] = await Promise.all([
+      api("/api/meta"), api("/api/adapters"), api("/api/config/profiles"), api("/api/config/schema"), api("/api/system"), api("/api/presets")]);
+    S.meta = meta; S.adapters = adapters.adapters; S.byId = Object.fromEntries(S.adapters.map(a => [a.id, a]));
+    S.profiles = profiles.profiles; S.activeProfiles = profiles.active; S.schema = schema; S.system = system; S.run.presets = presets.presets;
+  } catch (e) { clear($("#main")).appendChild(h("div", { class: "card" }, h("b", null, "Cannot reach the hub API: "), e.message, h("div", { class: "lbl" }, "If a token is required, open the URL printed by `python -m hub serve`."))); return; }
+  await refreshJobs(); loadResults();
+  const want = (location.hash || "").replace("#", ""); if (VIEWS.some(v => v[0] === want)) S.view = want;
+  renderNav(); render();
+  S.timer = setInterval(poll, 1500);
+}
+window.addEventListener("hashchange", () => { const want = (location.hash || "").replace("#", ""); if (VIEWS.some(v => v[0] === want) && want !== S.view) { S.view = want; renderNav(); render(); } });
+boot();
+</script>
+</body>
+</html>

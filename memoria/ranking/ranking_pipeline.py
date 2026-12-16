@@ -7,6 +7,7 @@ from core.context_builder import ContextBuilder
 from ranking.score_finalizer import ScoreFinalizer
 from cache.config import settings
 from ranking.bm25_ranker import BM25
+import math
 import time
 
 
@@ -182,6 +183,101 @@ class RankingPipeline:
     # Ranking Pipeline
     # ----------------------------------------------------
 
+    @staticmethod
+    def _unit_score(value):
+        """Map a non-negative raw retrieval score to [0, 1)."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value) or value <= 0.0:
+            return 0.0
+        return value / (1.0 + value)
+
+    def _prepare_retrieval_scores(self, candidates):
+        """Normalize heterogeneous retriever scores for the semantic signal.
+
+        Fusion RRF scores and FAISS similarity scores have different scales.
+        Convert them to a shared candidate-relative range without overwriting
+        CandidateRecord.retrieval_score, which remains the raw retriever value.
+        """
+        if not candidates:
+            return
+
+        raw_scores = []
+        for candidate in candidates:
+            raw = candidate.diagnostics.get(
+                "ranking_retrieval_score_raw",
+                candidate.retrieval_score,
+            )
+            retrieval_sources = candidate.diagnostics.get("retrieval_sources", [])
+            if isinstance(retrieval_sources, str):
+                retrieval_sources = [retrieval_sources]
+            try:
+                raw = float(raw or 0.0)
+            except (TypeError, ValueError):
+                raw = 0.0
+            if candidate.diagnostics.get("source") == "bm25":
+                raw = 0.0
+            elif raw <= 0.0 and "bm25" in retrieval_sources:
+                raw = 0.0
+            if not math.isfinite(raw):
+                raw = 0.0
+            candidate.diagnostics.setdefault(
+                "retrieval_score_raw",
+                float(candidate.retrieval_score or 0.0),
+            )
+            candidate.diagnostics["ranking_retrieval_score_raw"] = raw
+            raw_scores.append(raw)
+
+        low = min(raw_scores)
+        high = max(raw_scores)
+        spread = high - low
+
+        for candidate, raw in zip(candidates, raw_scores):
+            if spread > 1e-12:
+                normalized = (raw - low) / spread
+            elif high > 0.0:
+                normalized = 1.0
+            else:
+                normalized = 0.0
+            candidate.diagnostics["ranking_retrieval_score"] = normalized
+            candidate.diagnostics["retrieval_score_normalized"] = normalized
+
+    def _prepare_bm25_scores(self, query, candidates):
+        """Populate bounded BM25 scores before the main ranker consumes them."""
+        if not candidates:
+            return 0.0
+
+        start = time.perf_counter()
+        use_bm25 = (
+            self.bm25 is not None
+            and getattr(settings, "USE_BM25", False)
+            and bool(query.tokens)
+        )
+
+        raw_scores = {}
+        if use_bm25:
+            candidate_ids = [candidate.memory.id for candidate in candidates]
+            raw_scores = self.bm25.score_ids(query.tokens, candidate_ids)
+
+        for candidate in candidates:
+            raw = raw_scores.get(candidate.memory.id, 0.0)
+            try:
+                raw = max(0.0, float(raw))
+            except (TypeError, ValueError):
+                raw = 0.0
+            if not math.isfinite(raw):
+                raw = 0.0
+            candidate.diagnostics["bm25_raw_score"] = raw
+            candidate.bm25_score = self._unit_score(raw)
+            candidate.diagnostics["bm25_score"] = candidate.bm25_score
+            candidate.diagnostics["bm25_normalized"] = True
+
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        debug(f"[Pipeline] bm25: {elapsed_ms:.2f}ms")
+        return elapsed_ms
+
     def run(self, query, candidates):
         diagnostics = {}
         t_total_start = time.perf_counter()
@@ -190,15 +286,16 @@ class RankingPipeline:
         if self.plugin_manager:
             try:
                 self.plugin_manager.memoria_ranking_pre(
-                    query,
-                    candidates
+                    query=query,
+                    candidates=candidates,
                 )
             except Exception as e:
                 debug(f"[Plugin] ranking_pre error: {e}")
 
-        # --- Ensure routing signals are passed to ranker ---
-        # MemoryRanker.get_weights_for_type() reads
-        # query.metadata.get("routing_signals")
+        # --- Prepare comparable retrieval signals before scoring ---
+        self._prepare_retrieval_scores(candidates)
+        bm25_ms = self._prepare_bm25_scores(query, candidates)
+        diagnostics["bm25_ms"] = round(bm25_ms, 2)
 
         # --- Ranker ---
         t0 = time.perf_counter()
@@ -217,6 +314,24 @@ class RankingPipeline:
 
         diagnostics["rank_count"] = len(candidates)
         diagnostics["rank_ms"] = round(t_rank, 2)
+
+        # Cross-encoder scores are produced upstream for the retrieved top-k.
+        # Keep those candidates ahead of the context-budget stage so they are
+        # not filtered out before the rerank signal can be applied.
+        cross_encoder_candidates = [
+            candidate for candidate in candidates
+            if "cross_encoder_score" in candidate.diagnostics
+        ]
+        if cross_encoder_candidates:
+            cross_encoder_candidates.sort(
+                key=lambda candidate: float(candidate.diagnostics.get("cross_encoder_score", float("-inf"))),
+                reverse=True,
+            )
+            cross_encoder_ids = {candidate.memory.id for candidate in cross_encoder_candidates}
+            candidates = cross_encoder_candidates + [
+                candidate for candidate in candidates
+                if candidate.memory.id not in cross_encoder_ids
+            ]
 
         # --- Normalizer ---
         t0 = time.perf_counter()
@@ -247,57 +362,8 @@ class RankingPipeline:
             f"{t_boost:.2f}ms"
         )
 
-        # --- BM25 Scoring ---
-        #
-        # Candidates already contain real memory IDs.
-        # BM25 resolves those IDs internally to corpus positions.
-        t0 = time.perf_counter()
-
-        if (
-            self.bm25 is not None
-            and getattr(settings, "USE_BM25", False)
-        ):
-            query_tokens = query.tokens
-
-            if query_tokens and candidates:
-                candidate_ids = [
-                    candidate.memory.id
-                    for candidate in candidates
-                ]
-
-                scores = self.bm25.score_ids(
-                    query_tokens,
-                    candidate_ids
-                )
-
-                for candidate in candidates:
-                    memory_id = candidate.memory.id
-
-                    candidate.bm25_score = scores.get(
-                        memory_id,
-                        0.0
-                    )
-
-                    candidate.diagnostics["bm25_score"] = (
-                        candidate.bm25_score
-                    )
-
-            else:
-                for candidate in candidates:
-                    candidate.bm25_score = 0.0
-                    candidate.diagnostics["bm25_score"] = 0.0
-
-        t_bm25 = (time.perf_counter() - t0) * 1000
-
-        debug(
-            f"[Pipeline] bm25: "
-            f"{t_bm25:.2f}ms"
-        )
-
-        diagnostics["bm25_ms"] = round(
-            t_bm25,
-            2
-        )
+        # BM25 was prepared before the main ranker so its configured signal
+        # participates in base_score as well as finalization.
 
         diagnostics["boosted_top"] = [
             {
@@ -306,20 +372,6 @@ class RankingPipeline:
             }
             for candidate in candidates[:5]
         ]
-
-        # --- Finalizer ---
-        t0 = time.perf_counter()
-
-        candidates = self.finalizer.finalize(
-            candidates
-        )
-
-        t_finalize = (time.perf_counter() - t0) * 1000
-
-        debug(
-            f"[Pipeline] finalizer: "
-            f"{t_finalize:.2f}ms"
-        )
 
         # --- Context Builder ---
         t0 = time.perf_counter()
@@ -367,13 +419,9 @@ class RankingPipeline:
             diagnostics["mmr_changed"] = (
                 before_mmr != after_mmr
             )
-            diagnostics["mmr_moves"] = sum(
-                1
-                for a, b in zip(
-                    before_mmr,
-                    after_mmr
-                )
-                if a != b
+            diagnostics["mmr_moves"] = self.mmr.last_diagnostics.get(
+                "total_moves",
+                0
             )
 
         else:
@@ -394,11 +442,36 @@ class RankingPipeline:
                 "(disabled via settings)"
             )
 
-        # Always populate MMR top diagnostics.
+        # --- Finalizer ---
+        t0 = time.perf_counter()
+
+        candidates = self.finalizer.finalize(
+            candidates
+        )
+
+        if getattr(settings, "MMR_ENABLED", False) and self.mmr.enabled:
+            candidates.sort(
+                key=lambda candidate: candidate.mmr_score,
+                reverse=True,
+            )
+
+        t_finalize = (time.perf_counter() - t0) * 1000
+
+        debug(
+            f"[Pipeline] finalizer: "
+            f"{t_finalize:.2f}ms"
+        )
+
+        diagnostics["finalizer_ms"] = round(
+            t_finalize,
+            2
+        )
+
+        # --- MMR diagnostics ---
         diagnostics["mmr_top"] = [
             {
                 "id": candidate.memory.id,
-                "score": candidate.final_score
+                "score": candidate.mmr_score
             }
             for candidate in candidates[:5]
         ]
@@ -460,8 +533,9 @@ class RankingPipeline:
         if self.plugin_manager:
             try:
                 self.plugin_manager.memoria_ranking_post(
-                    query,
-                    candidates
+                    query=query,
+                    candidates=candidates,
+                    scored_candidates=candidates,
                 )
             except Exception as e:
                 debug(

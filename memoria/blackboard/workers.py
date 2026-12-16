@@ -1,4 +1,6 @@
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Dict, Any
 
 from cache.config import settings
@@ -94,9 +96,10 @@ def _shard_filter(
 
 def _dedupe_candidates(candidates):
     """
-    Deduplicate candidate tuples by real memory ID.
+    Deduplicate FAISS (memory ID, L2 distance) pairs.
 
-    Keeps the highest score encountered for each memory.
+    A parent memory can appear more than once when several chunk vectors
+    match. Keep its nearest chunk (minimum distance), not the worst one.
     """
     unique = {}
 
@@ -110,7 +113,7 @@ def _dedupe_candidates(candidates):
 
         previous = unique.get(memory_id)
 
-        if previous is None or score > previous:
+        if previous is None or score < previous:
             unique[memory_id] = score
 
     return list(unique.items())
@@ -341,6 +344,24 @@ class BM25Worker(Worker):
             if ids:
                 candidate_ids.update(ids)
 
+        # Optional CUAD-style ordered proximity clauses. The ordinary BM25
+        # path is byte-for-byte behaviorally unchanged when this payload key
+        # is absent or empty.
+        weighted_phrases = payload.get("weighted_phrases") or []
+        phrase_matches = []
+        for clause in weighted_phrases:
+            phrase_tokens = clause.get("tokens") or []
+            slop = clause.get("proximity", 0)
+            boost = clause.get("boost", 1.0)
+            try:
+                boost = max(0.0, float(boost))
+            except (TypeError, ValueError):
+                boost = 1.0
+            matches = self.inverted_index.proximity_search(phrase_tokens, slop)
+            if matches:
+                candidate_ids.update(matches)
+                phrase_matches.append((matches, boost))
+
         candidate_ids = [
             memory_id
             for memory_id in (
@@ -359,37 +380,40 @@ class BM25Worker(Worker):
             }
 
         # ------------------------------------------------------------------
-        # Score ALL candidate IDs first (before shard filtering)
+        # Shard BEFORE scoring.
         #
-        # BM25 scores are computed once and carried forward with the candidate.
+        # A document's BM25 score depends only on that document and the
+        # corpus statistics, never on the other candidates, so scoring just
+        # this shard's IDs gives exactly the same scores while doing 1/N of
+        # the work (previously every shard task scored every candidate).
         # ------------------------------------------------------------------
+
+        total_candidates = len(candidate_ids)
+
+        if num_shards > 1:
+            candidate_ids = _shard_filter(
+                candidate_ids,
+                lambda memory_id: memory_id,
+                shard_id,
+                num_shards,
+            )
 
         scores = self.bm25_ranker.score_ids(
             query_tokens,
             candidate_ids,
         )
 
-        candidates = [
-            (
-                memory_id,
-                float(scores.get(memory_id, 0.0)),
-            )
-            for memory_id in candidate_ids
-        ]
-
-        # ------------------------------------------------------------------
-        # Filter by shard AFTER scoring.
-        #
-        # This ensures we have scores for all IDs before shard filtering,
-        # not just the ones that happen to belong to this shard.
-        # ------------------------------------------------------------------
-
-        candidates = _shard_filter(
-            candidates,
-            lambda candidate: candidate[0],
-            shard_id,
-            num_shards,
-        )
+        candidates = []
+        for memory_id in candidate_ids:
+            score = float(scores.get(memory_id, 0.0))
+            # Boost is additive and decays with the number of intervening
+            # tokens. This keeps the query's native BM25 score intact while
+            # making explicit phrase evidence visible in the lexical rank.
+            for matches, boost in phrase_matches:
+                slop = matches.get(memory_id)
+                if slop is not None:
+                    score += boost / (1.0 + slop)
+            candidates.append((memory_id, score))
 
         candidates.sort(
             key=lambda item: (
@@ -416,7 +440,7 @@ class BM25Worker(Worker):
             "candidates": candidates,
             "count": len(candidates),
             "diagnostics": {
-                "candidate_count": len(candidate_ids),
+                "candidate_count": total_candidates,
                 "scored_count": len(candidates),
                 "shard_id": shard_id,
                 "num_shards": num_shards,
@@ -444,6 +468,20 @@ class GraphWorker(Worker):
         payload: Dict[str, Any],
     ) -> Dict[str, Any]:
         start = time.perf_counter()
+
+        # Pick up edges written since the graph was last built.
+        refresh = getattr(self.numpy_graph, "refresh_if_dirty", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception as e:
+                debug(f"[GraphWorker] graph refresh failed: {e}")
+                return {
+                    "error": f"Graph refresh failed: {type(e).__name__}: {e}",
+                    "source": "graph",
+                    "candidates": [],
+                    "count": 0,
+                }
 
         entities = payload.get(
             "entities",
@@ -484,11 +522,48 @@ class GraphWorker(Worker):
                 "count": 0,
             }
 
-        search_limit = (
-            limit * num_shards
-            if num_shards > 1
-            else limit
+        configured_search_limit = max(
+            limit,
+            int(getattr(settings, "GRAPH_SEARCH_LIMIT", limit)),
         )
+        search_limit = (
+            configured_search_limit * num_shards
+            if num_shards > 1
+            else configured_search_limit
+        )
+
+        # Scored mode (used by the Hydra early-fusion worker): same graph,
+        # but candidates carry a real evidence score instead of 0.0.
+        if payload.get("scored") and hasattr(
+            self.numpy_graph, "multi_hop_search_scored"
+        ):
+            scored = []
+            for value, score in self.numpy_graph.multi_hop_search_scored(
+                entities,
+                depth=depth,
+                limit=search_limit,
+            ):
+                memory_id = _memory_id(value)
+                if memory_id is None or not _belongs_to_shard(
+                    memory_id, shard_id, num_shards
+                ):
+                    continue
+                scored.append((memory_id, float(score)))
+
+            scored = scored[:limit]
+
+            return {
+                "source": "graph",
+                "candidates": scored,
+                "count": len(scored),
+                "diagnostics": {
+                    "search_limit": search_limit,
+                    "requested_limit": limit,
+                    "shard_id": shard_id,
+                    "num_shards": num_shards,
+                    "scored": True,
+                },
+            }
 
         memory_ids = self.numpy_graph.multi_hop_search(
             entities,
@@ -783,9 +858,54 @@ class FusionWorker(Worker):
         self.faiss_worker = faiss_worker
         self.bm25_worker = bm25_worker
 
+        # FAISS (C++, releases GIL) and BM25 (pure Python, holds GIL)
+        # are independent read-only operations. Running them concurrently
+        # helps only when the host has spare cores.
+        #
+        # On 2-core constrained hardware (Celeron N4020, older ARM), BM25
+        # holds the GIL for its full execution, so the FAISS thread cannot
+        # make progress until BM25 yields. The result is serial-equivalent
+        # throughput plus GIL round-trip overhead on the critical path,
+        # which occasionally pushes queries past
+        # QUERY_RETRIEVAL_DEADLINE_MS.
+        #
+        # Gate: >= 4 cores enables the executor. Below that we run FAISS
+        # and BM25 serially with the same call shape so diagnostics stay
+        # consistent across both paths.
+        cpu_count = os.cpu_count() or 1
+        self._parallel = cpu_count >= 4
+        self._retrieval_executor = (
+            ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="memoria-fusion",
+            )
+            if self._parallel
+            else None
+        )
+
         # Retained for backwards compatibility with callers that provide it.
         # RRF itself does not use a semantic_weight.
         self.semantic_weight = semantic_weight
+
+    @staticmethod
+    def _timed_call(fn, payload):
+        """Run one source; convert raised failures into diagnosable results."""
+        started = time.perf_counter()
+        try:
+            result = fn(payload)
+        except Exception as exc:
+            result = {
+                "error": f"{type(exc).__name__}: {exc}",
+                "candidates": [],
+                "count": 0,
+            }
+        return result, round((time.perf_counter() - started) * 1000.0, 3)
+
+    def shutdown(self):
+        """Release the fusion executor if one was created."""
+        if self._retrieval_executor is not None:
+            self._retrieval_executor.shutdown(wait=True)
+            self._retrieval_executor = None
 
     def process(
         self,
@@ -823,19 +943,55 @@ class FusionWorker(Worker):
 
         source_limit = top_k * 2
 
-        faiss_result = self.faiss_worker.process({
+        faiss_payload = {
             "vector": payload.get("vector"),
             "top_k": source_limit,
             "shard_id": shard_id,
             "num_shards": num_shards,
-        })
-
-        bm25_result = self.bm25_worker.process({
+        }
+        bm25_payload = {
             "tokens": payload.get("tokens", []),
+            "weighted_phrases": payload.get("weighted_phrases", []),
             "limit": source_limit,
             "shard_id": shard_id,
             "num_shards": num_shards,
-        })
+        }
+
+        # ------------------------------------------------------------------
+        # Parallel path (>= 4 cores).
+        # ------------------------------------------------------------------
+
+        if self._parallel:
+            faiss_future = self._retrieval_executor.submit(
+                self._timed_call,
+                self.faiss_worker.process,
+                faiss_payload,
+            )
+            bm25_future = self._retrieval_executor.submit(
+                self._timed_call,
+                self.bm25_worker.process,
+                bm25_payload,
+            )
+
+            # Retrieve both results before propagating an exception so
+            # neither source is left running after this fusion call fails.
+            wait([faiss_future, bm25_future])
+            faiss_result, faiss_ms = faiss_future.result()
+            bm25_result, bm25_ms = bm25_future.result()
+
+        # ------------------------------------------------------------------
+        # Serial path (< 4 cores).
+        # ------------------------------------------------------------------
+
+        else:
+            faiss_result, faiss_ms = self._timed_call(
+                self.faiss_worker.process,
+                faiss_payload,
+            )
+            bm25_result, bm25_ms = self._timed_call(
+                self.bm25_worker.process,
+                bm25_payload,
+            )
 
         faiss_candidates = (
             faiss_result.get(
@@ -956,6 +1112,128 @@ class FusionWorker(Worker):
 
         debug(
             f"FusionWorker "
+            f"(RRF, k={rrf_k}, "
+            f"{'parallel' if self._parallel else 'serial'}): "
+            f"fusion={fusion_time:.2f}ms, "
+            f"count={len(top_candidates)}"
+        )
+
+        return {
+            "source": "fusion",
+            "candidates": top_candidates,
+            "count": len(top_candidates),
+            "diagnostics": {
+                "rrf_k": rrf_k,
+                "source_limit": source_limit,
+                "parallel": self._parallel,
+                "faiss_count": len(faiss_rank),
+                "bm25_count": len(bm25_rank),
+                # A head that returns {"error": ...} instead of raising is
+                # otherwise indistinguishable from "found nothing".
+                "source_errors": {
+                    name: result["error"]
+                    for name, result in (
+                        ("faiss", faiss_result),
+                        ("bm25", bm25_result),
+                    )
+                    if isinstance(result, dict) and result.get("error")
+                },
+                "overlap_count": len(
+                    set(faiss_rank)
+                    & set(bm25_rank)
+                ),
+                "source_timings_ms": {
+                    "faiss": faiss_ms,
+                    "bm25": bm25_ms,
+                },
+                "shard_id": shard_id,
+                "num_shards": num_shards,
+                "source_scores": {
+                    str(memory_id): {
+                        "faiss_rank": faiss_rank.get(
+                            memory_id
+                        ),
+                        "faiss_distance": faiss_score.get(
+                            memory_id
+                        ),
+                        "bm25_rank": bm25_rank.get(
+                            memory_id
+                        ),
+                        "bm25_score": bm25_score.get(
+                            memory_id
+                        ),
+                    }
+                    for memory_id in (
+                        memory_id
+                        for memory_id, _ in top_candidates
+                    )
+                },
+            },
+        }
+
+        # ------------------------------------------------------------------
+        # Reciprocal Rank Fusion.
+        # ------------------------------------------------------------------
+
+        rrf_k = int(
+            getattr(
+                settings,
+                "RRF_K",
+                60,
+            )
+        )
+
+        if rrf_k < 0:
+            rrf_k = 60
+
+        all_ids = (
+            set(faiss_rank)
+            | set(bm25_rank)
+        )
+
+        rrf_scores = {}
+
+        for memory_id in all_ids:
+            score = 0.0
+
+            rank = faiss_rank.get(
+                memory_id
+            )
+
+            if rank is not None:
+                score += 1.0 / (
+                    rank + rrf_k
+                )
+
+            rank = bm25_rank.get(
+                memory_id
+            )
+
+            if rank is not None:
+                score += 1.0 / (
+                    rank + rrf_k
+                )
+
+            rrf_scores[memory_id] = score
+
+        sorted_candidates = sorted(
+            rrf_scores.items(),
+            key=lambda item: (
+                -item[1],
+                item[0],
+            ),
+        )
+
+        top_candidates = sorted_candidates[
+            :top_k
+        ]
+
+        fusion_time = (
+            time.perf_counter() - start
+        ) * 1000
+
+        debug(
+            f"FusionWorker "
             f"(RRF, k={rrf_k}): "
             f"fusion={fusion_time:.2f}ms, "
             f"count={len(top_candidates)}"
@@ -970,10 +1248,24 @@ class FusionWorker(Worker):
                 "source_limit": source_limit,
                 "faiss_count": len(faiss_rank),
                 "bm25_count": len(bm25_rank),
+                # A head that returns {"error": ...} instead of raising is
+                # otherwise indistinguishable from "found nothing".
+                "source_errors": {
+                    name: result["error"]
+                    for name, result in (
+                        ("faiss", faiss_result),
+                        ("bm25", bm25_result),
+                    )
+                    if isinstance(result, dict) and result.get("error")
+                },
                 "overlap_count": len(
                     set(faiss_rank)
                     & set(bm25_rank)
                 ),
+                "source_timings_ms": {
+                    "faiss": faiss_ms,
+                    "bm25": bm25_ms,
+                },
                 "shard_id": shard_id,
                 "num_shards": num_shards,
                 "source_scores": {

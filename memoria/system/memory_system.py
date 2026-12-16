@@ -3,9 +3,11 @@ MemorySystem — Main entry point for the memory system.
 Facade that delegates to specialized handlers.
 """
 
+import sys
+
 from cache.config import settings
 from core.logger import debug
-from core.plugin_manager import MemoriaPluginManager  # <-- NEW IMPORT
+from core.plugin_manager import MemoriaPluginManager
 
 # Import the new internal modules (prefixed with _ to indicate internal)
 from system._initializer import initialize_components
@@ -26,6 +28,16 @@ class MemorySystem:
         self.embedder = embedder
         self.llm = llm
 
+        # ---- Plugin System ----
+        # Created and discovered BEFORE components so the extractor,
+        # ranking pipeline, router and scheduler receive the manager.
+        if getattr(settings, "PLUGIN_ENABLED", True):
+            self.plugin_manager = MemoriaPluginManager()
+            if getattr(settings, "PLUGIN_AUTO_LOAD", True):
+                self.plugin_manager.discover_plugins()
+        else:
+            self.plugin_manager = None
+
         # Initialize all components
         # This sets self.attribute_map, self.extractor, self.pruner, etc.
         initialize_components(self, db, vector_store, embedder, entity_store, llm)
@@ -33,18 +45,20 @@ class MemorySystem:
         # For backward compatibility with any external code checking these
         self.use_blackboard = getattr(settings, "USE_BLACKBOARD", False)
 
-        # ---- Plugin System ----
-        if getattr(settings, "PLUGIN_ENABLED", True):
-            self.plugin_manager = MemoriaPluginManager()
-            if getattr(settings, "PLUGIN_AUTO_LOAD", True):
-                self.plugin_manager.discover_plugins()
-                # Call startup hook
-                try:
-                    self.plugin_manager.memoria_on_startup()
-                except Exception as e:
-                    debug(f"[Plugin] Startup hook error: {e}")
-        else:
-            self.plugin_manager = None
+        # Datasets ingested in bulk live in dataset shards; make them searchable.
+        if getattr(settings, "DATASET_AUTO_ATTACH", True):
+            try:
+                from retrieval.dataset_shards.attach import attach_registered_datasets
+                attach_registered_datasets(self)
+            except Exception as e:
+                debug(f"[attach] dataset shards not attached: {e}")
+
+        # Call startup hook once components exist
+        if self.plugin_manager and getattr(settings, "PLUGIN_AUTO_LOAD", True):
+            try:
+                self.plugin_manager.memoria_on_startup()
+            except Exception as e:
+                debug(f"[Plugin] Startup hook error: {e}")
 
         debug("MemorySystem initialized")
 
@@ -63,7 +77,10 @@ class MemorySystem:
         # Pre-store hook
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_pre_store(text, metadata)
+                self.plugin_manager.memoria_pre_store(
+                    text=text,
+                    metadata=metadata,
+                )
             except Exception as e:
                 debug(f"[Plugin] pre-store hook error: {e}")
 
@@ -72,7 +89,11 @@ class MemorySystem:
         # Post-store hook
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_post_store(mem_id, text, metadata)
+                self.plugin_manager.memoria_post_store(
+                    mem_id=mem_id,
+                    text=text,
+                    metadata=metadata,
+                )
             except Exception as e:
                 debug(f"[Plugin] post-store hook error: {e}")
 
@@ -91,16 +112,28 @@ class MemorySystem:
         # Pre-store hook for batch
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_pre_store(texts, metadatas)
+                self.plugin_manager.memoria_pre_store(
+                    text=texts,
+                    metadata=metadatas,
+                )
             except Exception as e:
                 debug(f"[Plugin] pre-store hook error: {e}")
 
-        ids = handle_store_many(self, texts, metadatas=metadatas, skip_embedding_build=skip_embedding_build)
+        ids = handle_store_many(
+            self,
+            texts,
+            metadatas=metadatas,
+            skip_embedding_build=skip_embedding_build,
+        )
 
         # Post-store hook for batch
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_post_store(ids, texts, metadatas)
+                self.plugin_manager.memoria_post_store(
+                    mem_id=ids,
+                    text=texts,
+                    metadata=metadatas,
+                )
             except Exception as e:
                 debug(f"[Plugin] post-store hook error: {e}")
 
@@ -111,7 +144,9 @@ class MemorySystem:
         # Pre-query hook
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_pre_query(text)
+                self.plugin_manager.memoria_pre_query(
+                    text=text,
+                )
             except Exception as e:
                 debug(f"[Plugin] pre-query hook error: {e}")
 
@@ -120,7 +155,10 @@ class MemorySystem:
         # Post-query hook
         if self.plugin_manager:
             try:
-                self.plugin_manager.memoria_post_query(text, response)
+                self.plugin_manager.memoria_post_query(
+                    text=text,
+                    response=response,
+                )
             except Exception as e:
                 debug(f"[Plugin] post-query hook error: {e}")
 
@@ -141,27 +179,88 @@ class MemorySystem:
         debug(len(vector))
         debug(vector[:5])
         self.embedding_cache.add(mem_id, vector)
-        self.vector_store.add(mem_id, vector, persist=True)
+        self.vector_store.store(mem_id, vector, persist=True)
 
     def consolidate(self, threshold: float = None):
         """Run consolidation manually."""
-        threshold = threshold or getattr(settings, "CONSOLIDATE_THRESHOLD", 0.5)
-        self.consolidator.run(threshold)
+        threshold = threshold if threshold is not None else getattr(settings, "CONSOLIDATE_THRESHOLD", 0.85)
+        self.consolidator.run(
+            threshold,
+            batch_size=getattr(settings, "CONSOLIDATE_BATCH_SIZE", 500),
+        )
 
     def prune(self, dry_run: bool = False) -> dict:
         """Manually run the pruner."""
         return self.pruner.prune_now(dry_run=dry_run)
 
     def shutdown(self):
-        """Explicitly shut down the system and call plugin shutdown hooks."""
-        if self.plugin_manager:
+        """Stop all query/background executors before plugin hooks and DB close."""
+        if getattr(self, "_shutdown_complete", False):
+            return
+        self._shutdown_complete = True
+
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
             try:
-                self.plugin_manager.memoria_on_shutdown()
+                scheduler.shutdown(wait=True)
+            except Exception as e:
+                debug(f"[Scheduler] Shutdown error: {e}")
+
+        # Worker process methods are bound methods, so their owners expose
+        # shutdown() for internal executors (Fusion, Hydra, or plugins).
+        worker_owners = []
+        handlers = getattr(scheduler, "handlers", {}) if scheduler is not None else {}
+        worker_owners.extend(
+            getattr(handler, "__self__", None) for handler in handlers.values()
+        )
+        worker_owners.extend(
+            getattr(self, "worker_plugins", {}).values()
+        )
+        seen = set()
+        for worker in worker_owners:
+            if worker is None or id(worker) in seen:
+                continue
+            seen.add(id(worker))
+            stop = getattr(worker, "shutdown", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as e:
+                    debug(f"[Worker] Shutdown error: {e}")
+
+        consolidator = getattr(self, "consolidator", None)
+        if consolidator is not None:
+            try:
+                consolidator.stop_auto()
+            except Exception as e:
+                debug(f"[Consolidator] Shutdown error: {e}")
+
+        pruner = getattr(self, "pruner", None)
+        if pruner is not None:
+            try:
+                pruner.stop(wait=True)
+            except Exception as e:
+                debug(f"[MemoryPruner] Shutdown error: {e}")
+
+        plugin_manager = getattr(self, "plugin_manager", None)
+        if plugin_manager:
+            try:
+                plugin_manager.memoria_on_shutdown()
             except Exception as e:
                 debug(f"[Plugin] Shutdown hook error: {e}")
 
+        db = getattr(self, "db", None)
+        if db is not None:
+            try:
+                db.close()
+            except Exception as e:
+                debug(f"[Database] Shutdown error: {e}")
+
     def __del__(self):
         """Destructor – attempt to call shutdown hooks."""
+        # Joining executors/threads during interpreter teardown can hang.
+        if sys.is_finalizing():
+            return
         try:
             self.shutdown()
         except Exception:

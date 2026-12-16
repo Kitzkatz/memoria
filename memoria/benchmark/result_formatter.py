@@ -143,5 +143,5 @@ def build_output(
 
 def write_output(output_dict: Dict[str, Any], filepath: str):
     """Write the output dict to a JSON file."""
-    with open(filepath, "w") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
         json.dump(output_dict, f, indent=2)

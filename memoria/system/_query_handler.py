@@ -13,9 +13,17 @@ Retrieval policy:
 """
 
 import time
+from datetime import datetime, timezone
 
 from cache.config import settings
-from core.logger import debug
+from core.logger import debug, warn
+from system._source_diagnostics import (
+    annotate_candidates,
+    build_source_diagnostics,
+    candidate_ids,
+    collect_source_timings,
+    track_source_ranks,
+)
 
 from ranking.models import CandidateRecord
 from system._response_builder import (
@@ -24,13 +32,25 @@ from system._response_builder import (
 )
 
 from blackboard.scheduler import SourceCoveragePolicy
+from routing.matrix import get_workers_for_type
+from retrieval.profiles.context import get_active_query_profile
 
 # ---- NEW IMPORT ----
-from routing.matrix import get_workers_for_type
 
 
 # How many candidates to keep before expensive ranking.
 RANKING_CANDIDATE_LIMIT = 200
+
+
+def _ranking_candidate_limit():
+    try:
+        return max(1, int(getattr(
+            settings,
+            "RANKING_CANDIDATE_LIMIT",
+            RANKING_CANDIDATE_LIMIT,
+        )))
+    except (TypeError, ValueError):
+        return RANKING_CANDIDATE_LIMIT
 
 
 # ---------------------------------------------------------------------------
@@ -44,17 +64,224 @@ def _sort_candidates_by_retrieval_score(candidates):
     Also set final_score = base_score for response builder.
     """
     for c in candidates:
-        # Compute base_score if missing
-        if not hasattr(c, 'base_score') or c.base_score is None:
-            if c.distance is not None:
-                c.base_score = 1.0 / (1.0 + c.distance)
-            else:
-                c.base_score = 0.0
-        # Ensure final_score is set to base_score
-        c.final_score = c.base_score
-    candidates.sort(key=lambda c: c.base_score, reverse=True)
+        retrieval_score = getattr(c, "retrieval_score", None)
+        bm25_score = getattr(c, "bm25_score", 0.0) or 0.0
+
+        if retrieval_score is None:
+            retrieval_score = 0.0
+
+        # Pydantic supplies base_score/retrieval_score defaults of zero, so
+        # checking only for None prevented distance/BM25 fallback entirely.
+        if retrieval_score <= 0.0 and bm25_score > 0.0:
+            score = bm25_score
+        elif retrieval_score > 0.0:
+            score = retrieval_score
+        elif (
+            getattr(c, "graph_hit", False)
+            and getattr(c, "distance", None) is not None
+            and float(c.distance) > 0.0
+        ):
+            score = 1.0 / (1.0 + float(c.distance))
+        elif getattr(c, "distance", None) is not None and getattr(c, "distance", 0.0) > 0.0:
+            score = 1.0 / (1.0 + float(c.distance))
+        else:
+            score = 0.0
+
+        c.base_score = float(score)
+        c.final_score = float(score)
+    candidates.sort(key=lambda c: c.final_score, reverse=True)
     return candidates
 
+def _apply_cross_encoder_order(candidates):
+    """Honor cross-encoder reranking after the general ranker completes."""
+    scored = [
+        candidate for candidate in candidates
+        if "cross_encoder_score" in candidate.diagnostics
+    ]
+    if not scored:
+        return candidates
+
+    scored.sort(
+        key=lambda candidate: float(candidate.diagnostics.get("cross_encoder_score", float("-inf"))),
+        reverse=True,
+    )
+    scored_ids = {candidate.memory.id for candidate in scored}
+    remaining = [candidate for candidate in candidates if candidate.memory.id not in scored_ids]
+    for rank, candidate in enumerate(scored, start=1):
+        candidate.diagnostics["cross_encoder_rank"] = rank
+    return scored + remaining
+
+
+def _set_source_map(source_map, memory_id, source, score, graph_hit=False):
+    """Keep the strongest source's score semantics for each memory ID.
+
+    A BM25/graph/phrase hit must not overwrite an available FAISS or Fusion
+    score merely because its worker result was iterated later. BM25 is scored
+    independently in RankingPipeline for every retained candidate.
+    """
+    priority = {
+        "graph": 1,
+        "attribute": 2,
+        "phrase": 3,
+        "bm25": 4,
+        "faiss": 5,
+        "fusion": 6,
+    }
+    current = source_map.get(memory_id)
+    if current is None or priority.get(source, 0) >= priority.get(current[0], 0):
+        source_map[memory_id] = (source, float(score or 0.0), bool(graph_hit))
+
+
+class _OrderedIdSet(set):
+    """A set that also remembers the order in which ids first arrived."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.order = list(super().__iter__())
+
+    def add(self, item):
+        if item not in self:
+            self.order.append(item)
+        super().add(item)
+
+
+def _rank_ordered_ids(mem_ids, source_map):
+    """
+    Return candidate ids best-first: strongest retrieval source first
+    (fusion > faiss > bm25 ...), arrival order (retrieval rank) within a
+    source. Falls back to sorted ids if arrival order is unavailable.
+    """
+    order = getattr(mem_ids, "order", None)
+    if order is None:
+        return sorted(mem_ids)
+
+    priority = {
+        "graph": 1,
+        "attribute": 2,
+        "phrase": 3,
+        "bm25": 4,
+        "faiss": 5,
+        "fusion": 6,
+    }
+    position = {mem_id: i for i, mem_id in enumerate(order)}
+
+    return sorted(
+        order,
+        key=lambda m: (
+            -priority.get((source_map.get(m) or ("",))[0], 0),
+            position[m],
+        ),
+    )
+
+
+def _merge_candidate_records(*candidate_groups):
+    """Merge duplicate memory candidates without discarding retrieval signals."""
+    merged = {}
+    ordered = []
+
+    for group in candidate_groups:
+        for incoming in group:
+            memory_id = incoming.memory.id
+            existing = merged.get(memory_id)
+            if existing is None:
+                merged[memory_id] = incoming
+                ordered.append(incoming)
+                continue
+
+            existing_score = float(existing.retrieval_score or 0.0)
+            incoming_score = float(incoming.retrieval_score or 0.0)
+            incoming_source = incoming.diagnostics.get("source")
+            if incoming_source != "bm25" and incoming_score > existing_score:
+                existing.retrieval_score = incoming_score
+                existing.distance = incoming.distance
+                if incoming.embedding is not None:
+                    existing.embedding = incoming.embedding
+
+            existing.bm25_score = max(
+                float(existing.bm25_score or 0.0),
+                float(incoming.bm25_score or 0.0),
+            )
+            existing.graph_hit = existing.graph_hit or incoming.graph_hit
+
+            if existing.embedding is None and incoming.embedding is not None:
+                existing.embedding = incoming.embedding
+
+            for key, value in incoming.diagnostics.items():
+                if key not in existing.diagnostics or existing.diagnostics[key] in (None, 0, ""):
+                    existing.diagnostics[key] = value
+                elif key == "retrieval_sources":
+                    sources = set(existing.diagnostics.get(key, []))
+                    sources.update(value if isinstance(value, (list, tuple, set)) else [value])
+                    existing.diagnostics[key] = sorted(sources)
+
+            sources = set(existing.diagnostics.get("retrieval_sources", []))
+            for candidate_source in (existing.diagnostics.get("source"), incoming.diagnostics.get("source")):
+                if candidate_source:
+                    sources.add(candidate_source)
+            if sources:
+                existing.diagnostics["retrieval_sources"] = sorted(sources)
+
+    return ordered
+
+
+def _rrf_fuse_ranked(base_candidates, temporal_candidates):
+    """
+    Second-stage RRF fusion.
+
+    base_candidates:
+        Existing FAISS+BM25 Fusion results.
+
+    temporal_candidates:
+        TemporalWorker results.
+
+    Returns:
+        [(memory_id, rrf_score), ...]
+    """
+    if not base_candidates or not temporal_candidates:
+        return []
+
+    rrf_k = getattr(settings, "RRF_K", 60)
+
+    if rrf_k < 0:
+        rrf_k = 60
+
+    base_rank = {
+        int(mem_id): rank
+        for rank, (mem_id, _) in enumerate(
+            base_candidates,
+            start=1,
+        )
+    }
+
+    temporal_rank = {
+        int(mem_id): rank
+        for rank, (mem_id, _) in enumerate(
+            temporal_candidates,
+            start=1,
+        )
+    }
+
+    all_ids = set(base_rank) | set(temporal_rank)
+
+    scores = {}
+
+    for mem_id in all_ids:
+        score = 0.0
+
+        rank = base_rank.get(mem_id)
+        if rank is not None:
+            score += 1.0 / (rank + rrf_k)
+
+        rank = temporal_rank.get(mem_id)
+        if rank is not None:
+            score += 1.0 / (rank + rrf_k)
+
+        scores[mem_id] = score
+
+    return sorted(
+        scores.items(),
+        key=lambda item: (-item[1], item[0]),
+    )
 
 # ---------------------------------------------------------------------------
 # V4 retrieval completion policy
@@ -111,6 +338,53 @@ def handle_query(system, text):
 
     query = system.query_processor.process(text)
 
+    # Compose explicitly selected profiles with an optional context-local
+    # per-query override (used by CUAD). Empty RETRIEVAL_PROFILES and no
+    # query override preserve the original lexical query unchanged.
+    weighted_phrases = []
+    profile_sources = []
+    selected_profiles = getattr(system, "retrieval_profiles", {}) or {}
+    for profile_name, profile in selected_profiles.items():
+        profile_sources.append(profile_name)
+        for clause in profile.get("weighted_phrases", []):
+            phrase = str(clause.get("phrase", "")).strip()
+            phrase_tokens = system.query_processor.tokenize(phrase) if phrase else []
+            if phrase_tokens:
+                weighted_phrases.append({
+                    "tokens": phrase_tokens,
+                    "proximity": int(clause.get("proximity", 0)),
+                    "boost": float(clause.get("boost", 1.0)),
+                })
+                query.tokens.extend(
+                    token for token in phrase_tokens if token not in query.tokens
+                )
+        for term in profile.get("query_terms", []):
+            term_tokens = system.query_processor.tokenize(str(term))
+            query.tokens.extend(
+                token for token in term_tokens if token not in query.tokens
+            )
+
+    query_profile = get_active_query_profile()
+    if isinstance(query_profile, dict):
+        profile_sources.append(str(query_profile.get("name", "query_override")))
+        clauses = query_profile.get("keywords", query_profile.get("weighted_phrases", []))
+        for clause in clauses:
+            phrase = str(clause.get("phrase", "")).strip()
+            phrase_tokens = system.query_processor.tokenize(phrase) if phrase else []
+            if not phrase_tokens:
+                continue
+            weighted_phrases.append({
+                "tokens": phrase_tokens,
+                "proximity": int(clause.get("proximity", 0)),
+                "boost": float(clause.get("boost", 1.0)),
+            })
+            query.tokens.extend(
+                token for token in phrase_tokens if token not in query.tokens
+            )
+
+    if profile_sources:
+        query.metadata["retrieval_profiles"] = profile_sources
+
     query_process_ms = (
         time.perf_counter() - t_query_process
     ) * 1000
@@ -154,6 +428,7 @@ def handle_query(system, text):
             overall_start,
             text,
             query_process_ms,
+            weighted_phrases,
         )
 
     return _handle_query_v3_fallback(
@@ -165,6 +440,47 @@ def handle_query(system, text):
         text,
         query_process_ms,
     )
+
+
+_warned_dropped_workers = set()
+
+
+def _only_registered_workers(system, workers, memory_type_hint="general"):
+    """
+    Drop worker names that have no registered scheduler handler (e.g.
+    "fusion" when USE_FUSION is off or BM25 is unavailable). If nothing
+    requested is registered, fall back to the routing matrix list, then
+    to whatever is registered, so a query never submits unknown workers.
+    """
+    scheduler = getattr(system, "scheduler", None)
+    handlers = getattr(scheduler, "handlers", None)
+    if not isinstance(handlers, dict) or not handlers:
+        return list(workers)
+
+    kept = [w for w in workers if w in handlers]
+    if len(kept) != len(workers):
+        dropped = tuple(w for w in workers if w not in handlers)
+        if dropped not in _warned_dropped_workers:
+            _warned_dropped_workers.add(dropped)
+            warn(f"[MemorySystem] Requested workers not registered, skipping: {list(dropped)}")
+        debug(
+            f"[MemorySystem] Skipping unregistered workers: "
+            f"{[w for w in workers if w not in handlers]}"
+        )
+    if kept:
+        return kept
+
+    kept = [
+        w for w in get_workers_for_type(memory_type_hint)
+        if w in handlers
+    ]
+    if kept:
+        return kept
+
+    return [
+        w for w in ("faiss", "bm25", "graph", "attribute")
+        if w in handlers
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -179,18 +495,28 @@ def _handle_query_blackboard(
     overall_start,
     text,
     query_process_ms,
+    weighted_phrases=None,
 ):
     """
     V4 query path using blackboard workers and scheduler completion policy.
+
+    Retrieval architecture:
+
+        FAISS + BM25 -> Fusion #1
+        Temporal     -> independent temporal rank
+
+        Fusion #1 + Temporal -> Fusion #2
+
+    Temporal is query-global and runs once alongside the first-stage
+    retrieval workers. Non-temporal queries pass through the existing
+    Fusion result unchanged.
     """
 
     # ------------------------------------------------------------------
     # Retrieval diagnostics initialized up front.
-    #
-    # This guarantees that the diagnostic contract remains valid even
-    # when the relevance pool satisfies the query and workers are skipped.
     # ------------------------------------------------------------------
 
+    weighted_phrases = list(weighted_phrases or [])
     execution = None
     scheduler_wait_ms = 0.0
 
@@ -201,18 +527,48 @@ def _handle_query_blackboard(
 
     task_source_map = {}
 
+    # Defaults so source diagnostics work on every path (including the
+    # relevance-pool shortcut, which submits no retrieval tasks).
+    source_rank_maps = {}
+    worker_diagnostics = {}
+    fuser_used = None
+
     # ------------------------------------------------------------------
     # Retrieval boundary
-    #
-    # Everything from routing through candidate construction/type
-    # filtering belongs to the V4 retrieval section.
     # ------------------------------------------------------------------
 
     t0_retrieval = time.perf_counter()
+    query_reference_time = datetime.now(timezone.utc).isoformat()
 
     # ------------------------------------------------------------------
     # Step 1: Routing
     # ------------------------------------------------------------------
+
+    # QueryProcessor no longer sets memory_type_hint, so infer it here via
+    # the router (only when the caller did not supply one).
+    if (
+        not query.metadata.get("memory_type_hint")
+        and getattr(settings, "USE_ROUTING", True)
+        and getattr(settings, "USE_TYPE_DETECTION", True)
+        and getattr(system, "router", None)
+    ):
+        try:
+            _attr = query.metadata.get("attribute")
+            _detected_type, _detected_conf = (
+                system.router.get_matching_type(
+                    query.text,
+                    list(query.entities or []),
+                    [_attr] if _attr else None,
+                )
+            )
+            query.metadata["memory_type_hint"] = _detected_type
+            debug(
+                f"[MemorySystem] Detected type "
+                f"'{_detected_type}' "
+                f"(confidence={_detected_conf:.3f})"
+            )
+        except Exception as e:
+            debug(f"[MemorySystem] type detection failed: {e}")
 
     memory_type_hint = query.metadata.get(
         "memory_type_hint",
@@ -222,15 +578,35 @@ def _handle_query_blackboard(
     # ---- Plugin hook: pre-routing ----
     if system.plugin_manager:
         try:
-            system.plugin_manager.memoria_routing_pre(query, memory_type_hint)
+            system.plugin_manager.memoria_routing_pre(
+                query=query,
+                memory_type_hint=memory_type_hint,
+            )
         except Exception as e:
             debug(f"[Plugin] routing_pre error: {e}")
 
-    if getattr(settings, "USE_ROUTING", True) and hasattr(system, "router") and system.router:
+    if (
+        getattr(settings, "USE_ROUTING", True)
+        and hasattr(system, "router")
+        and system.router
+    ):
         route = system.router.route(memory_type_hint)
+
         # ---- USE FUSION-AWARE WORKER LIST ----
-        workers_to_use = getattr(settings, "WORKERS_TO_USE", get_workers_for_type(memory_type_hint))
-        graph_depth = route.get("graph_depth", getattr(settings, "GRAPH_DEPTH", 2))
+        workers_to_use = system.router.resolve_workers(
+            memory_type_hint,
+            configured_workers=getattr(settings, "WORKERS_TO_USE", None),
+        )
+        workers_to_use = _only_registered_workers(
+            system,
+            workers_to_use,
+            memory_type_hint,
+        )
+
+        graph_depth = route.get(
+            "graph_depth",
+            getattr(settings, "GRAPH_DEPTH", 2),
+        )
         signals = route.get("signals", {})
         pool = route.get("pool", "memories")
         fallback_pools = route.get("fallback_pools", [])
@@ -244,8 +620,27 @@ def _handle_query_blackboard(
 
     else:
         # ---- FALLBACK: use general fusion-aware workers ----
-        workers_to_use = get_workers_for_type("general")
-        graph_depth = getattr(settings, "GRAPH_DEPTH", 2)
+        router = getattr(system, "router", None)
+        workers_to_use = (
+            router.resolve_workers("general")
+            if router
+            else list(get_workers_for_type("general"))
+        )
+        # Preserve the historical general-route workers while still honoring
+        # explicitly selected new-style plugins when routing is disabled.
+        for plugin_name in getattr(system, "worker_plugins", {}):
+            if plugin_name in getattr(settings, "WORKERS_TO_USE", []) and plugin_name not in workers_to_use:
+                workers_to_use.append(plugin_name)
+        workers_to_use = _only_registered_workers(
+            system,
+            workers_to_use,
+            "general",
+        )
+        graph_depth = getattr(
+            settings,
+            "GRAPH_DEPTH",
+            2,
+        )
         signals = {}
         pool = "memories"
         fallback_pools = []
@@ -264,7 +659,10 @@ def _handle_query_blackboard(
                 "pool": pool,
                 "fallback_pools": fallback_pools,
             }
-            system.plugin_manager.memoria_routing_post(route_info)
+
+            system.plugin_manager.memoria_routing_post(
+                route=route_info,
+            )
         except Exception as e:
             debug(f"[Plugin] routing_post error: {e}")
 
@@ -303,7 +701,7 @@ def _handle_query_blackboard(
 
                     embedding = (
                         system.embedding_cache.get(mem_id)
-                        or system.vector_store.get(mem_id)
+                        or system.vector_store.fetch(mem_id)
                     )
 
                     relevance_candidates.append(
@@ -329,14 +727,42 @@ def _handle_query_blackboard(
                     )
                 )
             else:
-                type_rows = system.db.fetch_many(
-                    list(
+                # Prefer the relevance-ordered active pool; only fall back
+                # to the first TOP_K ids when no relevance data exists.
+                fallback_ids = []
+                relevance_manager = getattr(
+                    system,
+                    "relevance_manager",
+                    None,
+                )
+                if relevance_manager is not None:
+                    try:
+                        fallback_ids = list(
+                            relevance_manager.get_top_relevant(
+                                limit=settings.TOP_K,
+                            )
+                        )
+                    except Exception as e:
+                        debug(
+                            f"[MemorySystem] relevance fallback "
+                            f"unavailable: {e}"
+                        )
+
+                if not fallback_ids:
+                    fallback_ids = list(
                         range(
                             1,
                             settings.TOP_K + 1,
                         )
                     )
+
+                type_rows = system.db.fetch_many(
+                    fallback_ids
                 )
+
+            # fetch_many returns {id: row}; fetch_many_by_type returns [row]
+            if isinstance(type_rows, dict):
+                type_rows = list(type_rows.values())
 
             for row in type_rows:
                 if row:
@@ -347,7 +773,7 @@ def _handle_query_blackboard(
 
                     embedding = (
                         system.embedding_cache.get(row["id"])
-                        or system.vector_store.get(row["id"])
+                        or system.vector_store.fetch(row["id"])
                     )
 
                     relevance_candidates.append(
@@ -368,7 +794,10 @@ def _handle_query_blackboard(
     # Step 3: Relevance pool can satisfy query by itself
     # ------------------------------------------------------------------
 
-    if len(relevance_candidates) >= settings.TOP_K:
+    if (
+        len(relevance_candidates) >= settings.TOP_K
+        and not getattr(settings, "USE_TEMPORAL_WORKER", False)
+    ):
         candidates = relevance_candidates
 
         debug(
@@ -377,18 +806,27 @@ def _handle_query_blackboard(
         )
 
         # No workers were submitted, so skip scheduler hooks.
-        # We still call pre/post retrieval hooks to allow plugins to modify candidates.
+        # We still call pre/post retrieval hooks to allow plugins to
+        # modify candidates.
+
         # ---- Plugin hook: pre-retrieval (with empty list) ----
         if system.plugin_manager:
             try:
-                system.plugin_manager.memoria_retrieval_pre(query, [])
+                system.plugin_manager.memoria_retrieval_pre(
+                    query=query,
+                    candidates=[],
+                )
             except Exception as e:
                 debug(f"[Plugin] retrieval_pre error: {e}")
 
         # ---- Plugin hook: post-retrieval ----
         if system.plugin_manager:
             try:
-                system.plugin_manager.memoria_retrieval_post(query, candidates)
+                system.plugin_manager.memoria_retrieval_post(
+                    query=query,
+                    candidates=candidates,
+                    results=candidates,
+                )
             except Exception as e:
                 debug(f"[Plugin] retrieval_post error: {e}")
 
@@ -434,6 +872,12 @@ def _handle_query_blackboard(
         # --------------------------------------------------------------
 
         task_ids = []
+
+        # First-stage Fusion results and independent Temporal results.
+        fusion_candidates = []
+        temporal_candidates = []
+        temporal_active = False
+        final_fusion_ids = []
 
         top_k_per_shard = getattr(
             settings,
@@ -493,6 +937,7 @@ def _handle_query_blackboard(
                     "bm25",
                     {
                         "tokens": query.tokens,
+                        "weighted_phrases": weighted_phrases,
                         "limit": top_k_per_shard,
                         "shard_id": shard_id,
                         "num_shards": num_shards,
@@ -573,25 +1018,127 @@ def _handle_query_blackboard(
                 submitted_sources.add("attribute")
 
             # ----------------------------------------------------------
-            # Fusion
+            # First-stage Fusion
             # ----------------------------------------------------------
-            if "fusion" in workers_to_use:
+
+            if "fusion" in workers_to_use and "hydra" not in workers_to_use:
                 task_id = system.scheduler.submit(
                     "fusion",
                     {
                         "vector": vec,
                         "tokens": query.tokens,
+                        "weighted_phrases": weighted_phrases,
                         "top_k": top_k_per_shard,
                         "shard_id": shard_id,
                         "num_shards": num_shards,
-                    }
+                    },
                 )
+
                 task_ids.append(task_id)
                 task_source_map[task_id] = "fusion"
                 submitted_sources.add("fusion")
 
-        debug(f"[Fusion] task_ids: {task_ids}")
-        debug(f"[Fusion] submitted_sources: {submitted_sources}")
+            # ----------------------------------------------------------
+            # Hydra early fusion (supersedes "fusion" when listed)
+            # ----------------------------------------------------------
+
+            if "hydra" in workers_to_use:
+                task_id = system.scheduler.submit(
+                    "hydra",
+                    {
+                        "vector": vec,
+                        "tokens": query.tokens,
+                        "top_k": top_k_per_shard,
+                        "entities": query.entities,
+                        "depth": graph_depth,
+                        "graph_limit": graph_limit_per_shard,
+                        "shard_id": shard_id,
+                        "num_shards": num_shards,
+                    },
+                )
+
+                task_ids.append(task_id)
+                task_source_map[task_id] = "hydra"
+                submitted_sources.add("hydra")
+
+            # New-style workers use one generic dispatch path. Existing
+            # workers above intentionally remain hardwired for compatibility.
+            plugin_context = {
+                "api_version": 1,
+                "query": query,
+                "text": text,
+                "tokens": list(query.tokens),
+                "vector": vec,
+                "entities": list(query.entities or []),
+                "phrases": list(phrases or []),
+                "subject": subject,
+                "attribute": attribute,
+                "memory_type": memory_type_hint,
+                "weighted_phrases": list(weighted_phrases),
+                "top_k": top_k_per_shard,
+                "graph_depth": graph_depth,
+                "graph_limit": graph_limit_per_shard,
+                "shard_id": shard_id,
+                "num_shards": num_shards,
+            }
+            for plugin_name in workers_to_use:
+                plugin = getattr(system, "worker_plugins", {}).get(plugin_name)
+                if plugin is None:
+                    continue
+                task_specs = plugin.build_tasks(plugin_context)
+                if isinstance(task_specs, dict):
+                    task_specs = [task_specs]
+                for task_spec in task_specs or []:
+                    if not isinstance(task_spec, dict) or not isinstance(
+                        task_spec.get("payload"), dict
+                    ):
+                        raise TypeError(
+                            f"Worker plugin '{plugin_name}' build_tasks() must return "
+                            "task dictionaries containing a payload dictionary"
+                        )
+                    task_id = system.scheduler.submit(
+                        plugin_name,
+                        task_spec["payload"],
+                        priority=int(task_spec.get("priority", 0)),
+                    )
+                    task_ids.append(task_id)
+                    task_source_map[task_id] = plugin_name
+                    submitted_sources.add(plugin_name)
+
+        # --------------------------------------------------------------
+        # Temporal
+        #
+        # Temporal is query-global, not shard-local.
+        # Submit exactly once, alongside the first-stage retrieval.
+        # --------------------------------------------------------------
+
+        if getattr(
+            settings,
+            "USE_TEMPORAL_WORKER",
+            False,
+        ):
+            task_id = system.scheduler.submit(
+                "temporal",
+                {
+                    "query": text,
+                    "tokens": query.tokens,
+                    "top_k": top_k_per_shard * num_shards,
+                    "reference_time": query_reference_time,
+                },
+            )
+
+            task_ids.append(task_id)
+            task_source_map[task_id] = "temporal"
+            submitted_sources.add("temporal")
+
+        debug(
+            f"[Fusion] task_ids: {task_ids}"
+        )
+
+        debug(
+            f"[Fusion] submitted_sources: "
+            f"{submitted_sources}"
+        )
 
         debug(
             f"[MemorySystem] Submitted retrieval sources: "
@@ -599,9 +1146,15 @@ def _handle_query_blackboard(
         )
 
         # ---- Plugin hook: pre-scheduler ----
-        if system.plugin_manager:
+        # Scheduler.execute() owns these hooks when it has a manager;
+        # only call here if it does not, so hooks fire exactly once.
+        if system.plugin_manager and not getattr(
+            system.scheduler, "plugin_manager", None
+        ):
             try:
-                system.plugin_manager.memoria_scheduler_pre(task_ids)
+                system.plugin_manager.memoria_scheduler_pre(
+                    task_ids=task_ids,
+                )
             except Exception as e:
                 debug(f"[Plugin] scheduler_pre error: {e}")
 
@@ -618,11 +1171,13 @@ def _handle_query_blackboard(
         retrieval_deadline_ms = getattr(
             settings,
             "QUERY_RETRIEVAL_DEADLINE_MS",
-            100,
+            125,
         )
 
         retrieval_deadline = (
             retrieval_deadline_ms / 1000.0
+            if retrieval_deadline_ms and retrieval_deadline_ms > 0
+            else None
         )
 
         t_wait = time.perf_counter()
@@ -631,7 +1186,9 @@ def _handle_query_blackboard(
             task_ids,
             policy=policy,
             deadline=retrieval_deadline,
-            cancel_pending=False,
+            cancel_pending=bool(
+                getattr(settings, "QUERY_CANCEL_PENDING", False)
+            ),
         )
 
         scheduler_wait_ms = (
@@ -651,9 +1208,13 @@ def _handle_query_blackboard(
         )
 
         # ---- Plugin hook: post-scheduler ----
-        if system.plugin_manager:
+        if system.plugin_manager and not getattr(
+            system.scheduler, "plugin_manager", None
+        ):
             try:
-                system.plugin_manager.memoria_scheduler_post(execution)
+                system.plugin_manager.memoria_scheduler_post(
+                    execution_result=execution,
+                )
             except Exception as e:
                 debug(f"[Plugin] scheduler_post error: {e}")
 
@@ -693,8 +1254,13 @@ def _handle_query_blackboard(
 
         worker_results = execution.results
 
-        mem_ids = set()
+        mem_ids = _OrderedIdSet()
         source_map = {}
+
+        # Per-source rank maps + worker diagnostics (source diagnostics).
+        source_rank_maps = {}
+        worker_diagnostics = {}
+        fuser_used = None
 
         for result in worker_results:
             if not result:
@@ -707,64 +1273,162 @@ def _handle_query_blackboard(
                 [],
             )
 
+            # Hydra is an early-fusion worker: downstream it is handled
+            # exactly like the RRF fusion result.
+            if source == "hydra":
+                fuser_used = "hydra"
+                worker_diagnostics["hydra"] = result.get("diagnostics") or {}
+                track_source_ranks(source_rank_maps, "hydra", result_candidates)
+                source = "fusion"
+            elif source in ("fts5_fusion", "fts5_hydra", "dual_pass"):
+                # FTS5 twins of fusion / hydra and the dual-pass cascade: same downstream treatment,
+                # diagnostics kept under their own name.
+                fuser_used = source
+                worker_diagnostics[source] = result.get("diagnostics") or {}
+                track_source_ranks(source_rank_maps, source, result_candidates)
+                source = "fusion"
+            elif source == "fusion":
+                fuser_used = fuser_used or "fusion"
+                worker_diagnostics["fusion"] = result.get("diagnostics") or {}
+                track_source_ranks(source_rank_maps, "fusion", result_candidates)
+            elif source == "temporal":
+                if result.get("active", False):
+                    track_source_ranks(source_rank_maps, "temporal", result_candidates)
+                worker_diagnostics["temporal"] = result.get("diagnostics") or {}
+            elif source:
+                track_source_ranks(source_rank_maps, source, result_candidates)
+
             if source == "faiss":
                 for mem_id, dist in result_candidates:
                     mem_ids.add(mem_id)
 
-                    source_map[mem_id] = (
-                        "faiss",
-                        float(dist),
-                        False,
-                    )
+                    _set_source_map(source_map, mem_id, "faiss", dist, False)
 
             elif source == "bm25":
                 for mem_id, score in result_candidates:
                     mem_ids.add(mem_id)
-                    # Use raw BM25 score directly (higher is better)
-                    source_map[mem_id] = (
-                        "bm25",
-                        float(score),
-                        False,
-                    )
+
+                    # Use raw BM25 score directly (higher is better).
+                    _set_source_map(source_map, mem_id, "bm25", score, False)
 
             elif source == "graph":
-                for mem_id in result_candidates:
+                for mem_id in candidate_ids(result_candidates):
                     mem_ids.add(mem_id)
 
-                    source_map[mem_id] = (
-                        "graph",
-                        0.0,
-                        True,
-                    )
+                    _set_source_map(source_map, mem_id, "graph", 0.0, True)
 
             elif source == "phrase":
                 for mem_id, score in result_candidates:
                     mem_ids.add(mem_id)
 
-                    source_map[mem_id] = (
-                        "phrase",
-                        0.0,
-                        False,
-                    )
+                    _set_source_map(source_map, mem_id, "phrase", 0.0, False)
 
             elif source == "attribute":
                 for mem_id, dist in result_candidates:
                     mem_ids.add(mem_id)
 
-                    source_map[mem_id] = (
-                        "attribute",
-                        float(dist),
-                        False,
-                    )
+                    _set_source_map(source_map, mem_id, "attribute", dist, False)
+
             elif source == "fusion":
                 for mem_id, score in result_candidates:
+                    mem_id = int(mem_id)
+                    score = float(score)
+
                     mem_ids.add(mem_id)
-                    source_map[mem_id] = ("fusion", float(score), False)
+
+                    fusion_candidates.append(
+                        (mem_id, score)
+                    )
+
+                    _set_source_map(source_map, mem_id, "fusion", score, False)
+
+            elif source == "temporal":
+                temporal_active = bool(
+                    result.get("active", False)
+                )
+
+                if temporal_active:
+                    for mem_id, score in result_candidates:
+                        mem_id = int(mem_id)
+                        score = float(score)
+
+                        mem_ids.add(mem_id)
+
+                        temporal_candidates.append(
+                            (mem_id, score)
+                        )
+
+            elif source:
+                # Extension workers return (memory_id, score) pairs. Scores
+                # must be finite and higher-is-better; raw score semantics are
+                # retained as the candidate's retrieval/base score.
+                for mem_id, score in result_candidates:
+                    mem_id = int(mem_id)
+                    score = float(score)
+                    if not (score == score and abs(score) != float("inf")):
+                        continue
+                    mem_ids.add(mem_id)
+                    source_map[mem_id] = (source, score, False)
+
+        # --------------------------------------------------------------
+        # Step 7b: Second-stage Fusion
+        #
+        # Existing Fusion already performs:
+        #
+        #     FAISS + BM25 -> Fusion #1
+        #
+        # Temporal is independently ranked:
+        #
+        #     query -> Temporal
+        #
+        # Then:
+        #
+        #     Fusion #1 + Temporal -> Fusion #2
+        #
+        # Non-temporal queries leave the existing Fusion ordering
+        # completely untouched.
+        # --------------------------------------------------------------
+
+        if (
+            temporal_active
+            and fusion_candidates
+            and temporal_candidates
+        ):
+            final_fusion = _rrf_fuse_ranked(
+                fusion_candidates,
+                temporal_candidates,
+            )
+
+            final_fusion_ids = [
+                mem_id
+                for mem_id, _ in final_fusion
+            ]
+
+            for mem_id, score in final_fusion:
+                mem_ids.add(mem_id)
+
+                _set_source_map(source_map, mem_id, "fusion", score, False)
+
+            debug(
+                f"[TemporalFusion] "
+                f"base={len(fusion_candidates)}, "
+                f"temporal={len(temporal_candidates)}, "
+                f"final={len(final_fusion)}"
+            )
+
+        elif temporal_active:
+            debug(
+                "[TemporalFusion] Temporal active but "
+                "base Fusion or temporal candidates were unavailable"
+            )
 
         # ---- Plugin hook: pre-retrieval ----
         if system.plugin_manager:
             try:
-                system.plugin_manager.memoria_retrieval_pre(query, list(mem_ids))
+                system.plugin_manager.memoria_retrieval_pre(
+                    query=query,
+                    candidates=list(mem_ids),
+                )
             except Exception as e:
                 debug(f"[Plugin] retrieval_pre error: {e}")
 
@@ -772,14 +1436,41 @@ def _handle_query_blackboard(
         # Step 8: Cap candidates BEFORE DB fetch
         # --------------------------------------------------------------
 
-        mem_id_list = list(mem_ids)
+        if final_fusion_ids:
+            seen_ids = set(final_fusion_ids)
+
+            mem_id_list = (
+                final_fusion_ids
+                + [
+                    mem_id
+                    for mem_id in sorted(mem_ids)
+                    if mem_id not in seen_ids
+                ]
+            )
+        else:
+            mem_id_list = sorted(mem_ids)
 
         original_count = len(mem_id_list)
 
-        if len(mem_id_list) > RANKING_CANDIDATE_LIMIT:
-            mem_id_list = mem_id_list[
-                :RANKING_CANDIDATE_LIMIT
-            ]
+        candidate_limit = _ranking_candidate_limit()
+        if len(mem_id_list) > candidate_limit:
+            # Keep the best-ranked candidates, not the lowest ids.
+            ranked_ids = _rank_ordered_ids(mem_ids, source_map)
+
+            if final_fusion_ids:
+                seen_ids = set(final_fusion_ids)
+                mem_id_list = (
+                    list(final_fusion_ids)
+                    + [
+                        mem_id
+                        for mem_id in ranked_ids
+                        if mem_id not in seen_ids
+                    ]
+                )[:candidate_limit]
+            else:
+                mem_id_list = sorted(
+                    ranked_ids[:candidate_limit]
+                )
 
             debug(
                 f"[MemorySystem] Capped mem_ids "
@@ -831,29 +1522,56 @@ def _handle_query_blackboard(
 
             embedding = (
                 system.embedding_cache.get(mem_id)
-                or system.vector_store.get(mem_id)
+                or system.vector_store.fetch(mem_id)
             )
 
-            # Create candidate
+            # Create candidate.
             candidate = CandidateRecord(
                 memory=memory,
                 distance=dist,
                 embedding=embedding,
                 graph_hit=graph_hit,
             )
+            if source:
+                candidate.diagnostics["source"] = source
+                candidate.diagnostics["retrieval_sources"] = [source]
 
-            # ---- Set base_score based on retrieval source ----
             if source == "fusion":
-                # dist is already a similarity score from fusion worker
-                candidate.base_score = dist if dist is not None else 0.0
+                candidate.retrieval_score = (
+                    dist
+                    if dist is not None
+                    else 0.0
+                )
+                candidate.base_score = (
+                    candidate.retrieval_score
+                )
+
             elif source == "faiss":
-                # Convert distance to similarity (lower distance = higher similarity)
-                candidate.base_score = 1.0 / (1.0 + dist) if dist is not None else 0.0
+                candidate.retrieval_score = (
+                    1.0 / (1.0 + dist)
+                    if dist is not None
+                    else 0.0
+                )
+                candidate.base_score = (
+                    candidate.retrieval_score
+                )
+
             elif source == "bm25":
-                # dist is already inverted (1/(score+epsilon)) in source_map
-                candidate.base_score = dist if dist is not None else 0.0
+                candidate.bm25_score = (
+                    dist
+                    if dist is not None
+                    else 0.0
+                )
+                candidate.diagnostics["bm25_raw_score"] = candidate.bm25_score
+                candidate.retrieval_score = candidate.bm25_score
+                candidate.base_score = candidate.bm25_score
+
+            elif source not in (None, "graph", "phrase", "attribute"):
+                candidate.retrieval_score = float(dist or 0.0)
+                candidate.base_score = candidate.retrieval_score
+
             else:
-                # For graph, attribute, phrase – auxiliary, set to 0
+                candidate.retrieval_score = 0.0
                 candidate.base_score = 0.0
 
             worker_candidates.append(candidate)
@@ -862,22 +1580,10 @@ def _handle_query_blackboard(
         # Step 9: Merge candidates
         # --------------------------------------------------------------
 
-        candidates = (
-            relevance_candidates
-            + worker_candidates
+        candidates = _merge_candidate_records(
+            relevance_candidates,
+            worker_candidates,
         )
-
-        seen = set()
-        unique_candidates = []
-
-        for candidate in candidates:
-            if candidate.memory.id in seen:
-                continue
-
-            seen.add(candidate.memory.id)
-            unique_candidates.append(candidate)
-
-        candidates = unique_candidates
 
         debug(
             f"[MemorySystem] Total candidates "
@@ -890,42 +1596,85 @@ def _handle_query_blackboard(
         # ---- Plugin hook: post-retrieval ----
         if system.plugin_manager:
             try:
-                system.plugin_manager.memoria_retrieval_post(query, candidates)
+                system.plugin_manager.memoria_retrieval_post(
+                    query=query,
+                    candidates=candidates,
+                    results=candidates,
+                )
             except Exception as e:
                 debug(f"[Plugin] retrieval_post error: {e}")
 
     # ==================================================================
     # CROSS-ENCODER RERANKER (optional, configurable)
     # ==================================================================
-    if getattr(settings, "USE_CROSS_ENCODER", False) and len(candidates) > 1:
+    if (
+        getattr(settings, "USE_CROSS_ENCODER", False)
+        and len(candidates) > 1
+    ):
+        candidates = _sort_candidates_by_retrieval_score(candidates)
         try:
             from sentence_transformers import CrossEncoder
             import os
 
-            ce_path = getattr(settings, "CROSS_ENCODER_MODEL_PATH", "memory/models/cross-encoder")
-            top_k = getattr(settings, "CROSS_ENCODER_TOP_K", 100)
+            ce_path = getattr(
+                settings,
+                "CROSS_ENCODER_MODEL_PATH",
+                "memory/models/cross-encoder",
+            )
 
-            # Load the model from local path
+            top_k = getattr(
+                settings,
+                "CROSS_ENCODER_TOP_K",
+                100,
+            )
+
+            # Load the model from local path.
             ce = CrossEncoder(ce_path)
+
             top_candidates = candidates[:top_k]
-            pairs = [[query.text, c.memory.text] for c in top_candidates]
+
+            pairs = [
+                [query.text, c.memory.text]
+                for c in top_candidates
+            ]
+
             ce_scores = ce.predict(pairs)
 
-            for c, score in zip(top_candidates, ce_scores):
+            for c, score in zip(
+                top_candidates,
+                ce_scores,
+            ):
+                c.diagnostics["cross_encoder_score"] = float(score)
                 c.base_score = float(score)
-                c.final_score = float(score)  # also set final_score
+                c.final_score = float(score)
 
-            # Re-sort the top candidates by CE score
-            top_candidates.sort(key=lambda c: c.base_score, reverse=True)
+            # Re-sort the top candidates by CE score.
+            top_candidates.sort(
+                key=lambda c: c.base_score,
+                reverse=True,
+            )
 
-            # Merge back: top candidates first, then the rest
-            candidates = top_candidates + candidates[top_k:]
+            # Merge back: top candidates first, then the rest.
+            candidates = (
+                top_candidates
+                + candidates[top_k:]
+            )
 
-            debug(f"[Cross-Encoder] Reranked {len(top_candidates)} candidates")
+            debug(
+                f"[Cross-Encoder] "
+                f"Reranked {len(top_candidates)} candidates"
+            )
+
         except ImportError:
-            debug("[Cross-Encoder] sentence_transformers not installed. Skipping.")
+            debug(
+                "[Cross-Encoder] "
+                "sentence_transformers not installed. Skipping."
+            )
+
         except Exception as e:
-            debug(f"[Cross-Encoder] Error: {e}. Skipping.")
+            debug(
+                f"[Cross-Encoder] Error: {e}. Skipping."
+            )
 
     # ------------------------------------------------------------------
     # Step 10: Pass routing signals
@@ -980,17 +1729,28 @@ def _handle_query_blackboard(
 
     t_rank = time.perf_counter()
 
-    if getattr(settings, "RANKING_ENABLED", True):
-        # Full ranking pipeline
+    if getattr(
+        settings,
+        "RANKING_ENABLED",
+        True,
+    ):
+        # Full ranking pipeline.
         results, ranking_diag = system.pipeline.run(
             query,
             candidates,
         )
+
     else:
-        # Retrieval-only: use existing scores from retriever/fusion
-        # Sort candidates by base_score (or fallback to distance inverse)
-        results = _sort_candidates_by_retrieval_score(candidates)
-        ranking_diag = {"ranking_skipped": True}
+        # Retrieval-only: use existing scores from retriever/fusion.
+        results = _sort_candidates_by_retrieval_score(
+            candidates
+        )
+
+        ranking_diag = {
+            "ranking_skipped": True
+        }
+
+    results = _apply_cross_encoder_order(results)
 
     ranking_ms = (
         time.perf_counter() - t_rank
@@ -1002,9 +1762,44 @@ def _handle_query_blackboard(
 
     t_response = time.perf_counter()
 
+    # Per-source diagnostics (timings + who placed the top hit).
+    source_diagnostics = None
+
+    if getattr(settings, "SOURCE_DIAGNOSTICS_ENABLED", True):
+        try:
+            diag_top_k = int(getattr(settings, "SOURCE_DIAGNOSTICS_TOP_K", 5))
+            annotate_candidates(
+                results,
+                source_rank_maps,
+                worker_diagnostics,
+                top_k=diag_top_k,
+            )
+            source_diagnostics = build_source_diagnostics(
+                rank_maps=source_rank_maps,
+                timings=collect_source_timings(
+                    system.scheduler, task_source_map
+                ),
+                results=results,
+                worker_diagnostics=worker_diagnostics,
+                top_k=diag_top_k,
+                fuser_used=fuser_used,
+            )
+        except Exception as e:
+            debug(f"[SourceDiagnostics] skipped: {e}")
+
+    # Timings are read; release this query's scheduler/blackboard records so
+    # a long-lived process does not retain every query's candidates forever.
+    release_tasks = getattr(system.scheduler, "release_tasks", None)
+
+    if release_tasks is not None:
+        try:
+            release_tasks(list(task_source_map))
+        except Exception as e:
+            debug(f"[Scheduler] task release skipped: {e}")
+
     response = build_response(
         results,
-        limit=100,
+        limit=max(1, int(getattr(settings, "QUERY_RESULTS_LIMIT", 100))),
     )
 
     response_ms = (
@@ -1022,14 +1817,6 @@ def _handle_query_blackboard(
         response,
     )
 
-    if response:
-        top_result = response[0]
-
-        system.feedback.record_click(
-            top_result["id"],
-            text,
-        )
-
     feedback_ms = (
         time.perf_counter() - t_feedback
     ) * 1000
@@ -1041,12 +1828,17 @@ def _handle_query_blackboard(
     t_auto_store = time.perf_counter()
     auto_store_stored = 0
 
-    if hasattr(system, "auto_store") and system.auto_store:
+    if (
+        hasattr(system, "auto_store")
+        and system.auto_store
+    ):
         if settings.AUTO_STORE_MEMORIES:
-            auto_store_stored = system.auto_store.process_results(
-                text,
-                response,
-                memory_type_hint or "chat"
+            auto_store_stored = (
+                system.auto_store.process_results(
+                    text,
+                    response,
+                    memory_type_hint or "chat",
+                )
             )
 
     auto_store_ms = (
@@ -1160,7 +1952,7 @@ def _handle_query_blackboard(
                 3,
             ),
 
-            # New source-level scheduler diagnostics.
+            # Source-level scheduler diagnostics.
             "retrieval_submitted_sources": sorted(
                 submitted_sources
             ),
@@ -1174,14 +1966,35 @@ def _handle_query_blackboard(
                 failed_sources
             ),
 
+            # Temporal diagnostics.
+            "temporal_active": temporal_active,
+            "temporal_candidate_count": len(
+                temporal_candidates
+            ),
+            "temporal_fusion_applied": bool(
+                temporal_active
+                and fusion_candidates
+                and temporal_candidates
+            ),
+
             # Auto-store diagnostics.
             "auto_store_stored": auto_store_stored,
 
-            # Indicate if ranking was skipped
-            "ranking_skipped": not getattr(settings, "RANKING_ENABLED", True),
+            # Indicate if ranking was skipped.
+            "ranking_skipped": not getattr(
+                settings,
+                "RANKING_ENABLED",
+                True,
+            ),
+
+            # Per-source timings + top-hit attribution (additive).
+            **(
+                {"source_diagnostics": source_diagnostics}
+                if source_diagnostics is not None
+                else {}
+            ),
         },
     }
-
 
 # ---------------------------------------------------------------------------
 # V3 fallback
@@ -1244,10 +2057,9 @@ def _handle_query_v3_fallback(
 
     original_count = len(candidates)
 
-    if len(candidates) > RANKING_CANDIDATE_LIMIT:
-        candidates = candidates[
-            :RANKING_CANDIDATE_LIMIT
-        ]
+    candidate_limit = _ranking_candidate_limit()
+    if len(candidates) > candidate_limit:
+        candidates = candidates[:candidate_limit]
 
         debug(
             f"[MemorySystem] Capped candidates "
@@ -1279,6 +2091,8 @@ def _handle_query_v3_fallback(
         results = _sort_candidates_by_retrieval_score(candidates)
         ranking_diag = {"ranking_skipped": True}
 
+    results = _apply_cross_encoder_order(results)
+
     ranking_ms = (
         time.perf_counter() - t0_rank
     ) * 1000
@@ -1309,13 +2123,7 @@ def _handle_query_v3_fallback(
         response,
     )
 
-    if response:
-        top_result = response[0]
-
-        system.feedback.record_click(
-            top_result["id"],
-            text,
-        )
+    
 
     feedback_ms = (
         time.perf_counter() - t_feedback

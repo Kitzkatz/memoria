@@ -24,7 +24,7 @@ class Router:
         self.matrix = matrix or ROUTING_MATRIX
         self.default_type = "general"
         self.type_priority = TYPE_PRIORITY
-        self.plugin_manager = plugin_manager  # <-- NEW
+        self.plugin_manager = plugin_manager
         # Cache for route lookups
         self._route_cache = {}
         self._signal_cache = {}
@@ -34,13 +34,6 @@ class Router:
         Return the routing configuration for a memory type.
         Cached for performance.
         """
-        # ---- Plugin hook: pre-routing ----
-        if self.plugin_manager:
-            try:
-                self.plugin_manager.memoria_routing_pre(memory_type)
-            except Exception as e:
-                debug(f"[Plugin] router_pre error: {e}")
-
         # Check cache first
         if memory_type in self._route_cache:
             route = self._route_cache[memory_type]
@@ -55,13 +48,6 @@ class Router:
             # Cache and return
             self._route_cache[memory_type] = config
             route = config
-
-        # ---- Plugin hook: post-routing ----
-        if self.plugin_manager:
-            try:
-                self.plugin_manager.memoria_routing_post(route)
-            except Exception as e:
-                debug(f"[Plugin] router_post error: {e}")
 
         return route
 
@@ -82,12 +68,30 @@ class Router:
         """Return the workers to use for a memory type."""
         return self.route(memory_type)["workers"]
 
+    def resolve_workers(self, memory_type: str, configured_workers=None) -> list:
+        """Resolve the ordered worker names for one query.
+
+        An explicit configured list (WORKERS_TO_USE) takes precedence,
+        preserving the existing global override. Otherwise use the route's
+        worker list. The router returns names only; registration and execution
+        remain scheduler responsibilities.
+        """
+        allow_override = bool(
+            getattr(settings, "ROUTING_MATRIX_OVERRIDE", True)
+        )
+        selected = (
+            configured_workers
+            if configured_workers is not None and allow_override
+            else self.get_workers(memory_type)
+        )
+        return list(dict.fromkeys(str(name) for name in selected if str(name).strip()))
+
     def get_graph_depth(self, memory_type: str) -> int:
         """Return the graph depth for a memory type."""
         return self.route(memory_type)["graph_depth"]
 
     def get_fallback_pools(self, memory_type: str) -> list:
-        """Return the fallback pools for a memory type."""
+        """Return declared fallback pools for diagnostics and external callers."""
         return self.route(memory_type).get("fallback_pools", [])
 
     def get_entity_required(self, memory_type: str) -> bool:
@@ -108,7 +112,10 @@ class Router:
 
     def get_detection_hints(self, memory_type: str) -> dict:
         """Return the detection hints for a memory type."""
-        return self.route(memory_type).get("detection", {"keywords": [], "exclude": [], "min_confidence": 0.0})
+        return self.route(memory_type).get(
+            "detection",
+            {"keywords": [], "exclude": [], "min_confidence": 0.0}
+        )
 
     def list_types(self) -> list:
         """Return all available memory types."""
@@ -118,7 +125,12 @@ class Router:
         """Check if a memory type is valid."""
         return memory_type in self.matrix
 
-    def get_matching_type(self, query: str, entities: list = None, attributes: list = None) -> tuple:
+    def get_matching_type(
+        self,
+        query: str,
+        entities: list = None,
+        attributes: list = None
+    ) -> tuple:
         """
         Determine which memory type matches a query based on detection hints.
         Returns (type_name, confidence).
@@ -161,7 +173,12 @@ class Router:
 
         return best_type, best_confidence
 
-    def get_matching_type_detailed(self, query: str, entities: list = None, attributes: list = None) -> dict:
+    def get_matching_type_detailed(
+        self,
+        query: str,
+        entities: list = None,
+        attributes: list = None
+    ) -> dict:
         """
         Get detailed routing information including per-type scores.
         Useful for debugging and diagnostics.
@@ -192,7 +209,9 @@ class Router:
             }
 
         # Find the best match
-        best_type, best_confidence = self.get_matching_type(query, entities, attributes)
+        best_type, best_confidence = self.get_matching_type(
+            query, entities, attributes
+        )
         results["best"] = best_type
         results["best_confidence"] = best_confidence
 

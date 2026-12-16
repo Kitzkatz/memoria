@@ -2,10 +2,16 @@ import time
 import threading
 from typing import List, Dict, Any, Optional
 from core.logger import debug
+from cache.config import settings
+from system._index_sync import sync_indexes_after_bulk_delete
 import numpy as np
 
 
 class Consolidator:
+    # Late-bound by the initializer; lets merges refresh lexical/temporal
+    # indexes. Optional: None disables that step.
+    system = None
+
     def __init__(self, db, vector_store, embedding_cache):
         self.db = db
         self.vector_store = vector_store
@@ -13,12 +19,55 @@ class Consolidator:
         self._lock = threading.RLock()
         self._running = False
         self._stopping = False
+        self._auto_thread = None
+        self._auto_stop = threading.Event()
 
-    def run(self, threshold: float = 0.5, batch_size: int = 500, dry_run: bool = False):
+    def start_auto(self, interval=None, threshold=None, batch_size=None):
+        """Start opt-in periodic consolidation using configured intervals."""
+        interval = max(1, int(interval or getattr(settings, "CONSOLIDATE_INTERVAL", 3600)))
+        threshold = float(threshold if threshold is not None else getattr(settings, "CONSOLIDATE_THRESHOLD", 0.85))
+        batch_size = max(1, int(batch_size or getattr(settings, "CONSOLIDATE_BATCH_SIZE", 500)))
+
+        with self._lock:
+            if self._auto_thread is not None and self._auto_thread.is_alive():
+                return False
+            self._stopping = False
+            self._auto_stop.clear()
+
+            def _loop():
+                while not self._auto_stop.wait(interval):
+                    try:
+                        self.run(threshold=threshold, batch_size=batch_size)
+                    except Exception as exc:
+                        debug(f"[Consolidator] Automatic run failed: {exc}")
+
+            self._auto_thread = threading.Thread(
+                target=_loop,
+                name="memoria-auto-consolidator",
+                daemon=True,
+            )
+            self._auto_thread.start()
+            return True
+
+    def stop_auto(self, timeout=5.0):
+        """Stop periodic consolidation and let an active batch finish safely."""
+        self._stopping = True
+        self._auto_stop.set()
+        thread = self._auto_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        self._auto_thread = None
+
+    def run(self, threshold: float = None, batch_size: int = None, dry_run: bool = False):
         """
         Run consolidation on all memories.
         Process in batches to avoid OOM.
         """
+        if threshold is None:
+            threshold = float(getattr(settings, "CONSOLIDATE_THRESHOLD", 0.85))
+        if batch_size is None:
+            batch_size = max(1, int(getattr(settings, "CONSOLIDATE_BATCH_SIZE", 500)))
+
         with self._lock:
             if self._stopping:
                 debug("[Consolidator] Interrupted by stop signal")
@@ -75,7 +124,7 @@ class Consolidator:
                     mem_id = row["id"]
                     embedding = self.embedding_cache.get(mem_id)
                     if embedding is None:
-                        embedding = self.vector_store.get(mem_id)
+                        embedding = self.vector_store.fetch(mem_id)
                         if embedding is not None:
                             self.embedding_cache.add(mem_id, embedding)
 
@@ -179,10 +228,19 @@ class Consolidator:
             importance=min(1.0, best.get("importance", 0.5) + 0.1)
         )
 
-        # Soft delete the other memories
+        # Soft delete the other memories and remove their retrieval vectors
+        deleted_ids = []
         for mem_id in cluster_mem_ids:
             if mem_id != best["id"]:
                 self.db.delete(mem_id)
+                self.vector_store.remove(mem_id)
+                self.embedding_cache.remove(mem_id)
+                deleted_ids.append(mem_id)
+
+        try:
+            sync_indexes_after_bulk_delete(self.system, deleted_ids)
+        except Exception as e:
+            debug(f"[Consolidator] index sync failed: {e}")
 
         debug(f"[Consolidator] Merged {len(cluster_mem_ids)} memories into ID {best['id']}")
 

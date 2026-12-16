@@ -11,9 +11,18 @@ class ContextBuilder:
         min_score=None,
         token_budget=None
     ):
-        self.max_memories = max_memories or settings.CONTEXT_MAX_MEMORIES
-        self.min_score = min_score or settings.CONTEXT_MIN_SCORE
-        self.token_budget = token_budget or settings.CONTEXT_TOKEN_BUDGET
+        self.max_memories = (
+            max_memories if max_memories is not None
+            else settings.CONTEXT_MAX_MEMORIES
+        )
+        self.min_score = (
+            min_score if min_score is not None
+            else settings.CONTEXT_MIN_SCORE
+        )
+        self.token_budget = (
+            token_budget if token_budget is not None
+            else settings.CONTEXT_TOKEN_BUDGET
+        )
         self.tokens = TokenEstimator()
 
     # ----------------------------------
@@ -30,8 +39,19 @@ class ContextBuilder:
         # Score filtering
         filtered = [
             c for c in candidates
-            if c.base_score >= self.min_score
+            if (
+                c.base_score >= self.min_score
+                or "cross_encoder_score" in c.diagnostics
+            )
         ]
+
+        # A threshold should trim weak candidates, not erase a query's
+        # entire result set when every retrieved candidate falls just below
+        # it. The ranker has already sorted candidates by base score, so the
+        # best available result is a safe fallback.
+        if not filtered and candidates:
+            filtered = [max(candidates, key=lambda candidate: candidate.base_score)]
+            filtered[0].diagnostics["context_threshold_fallback"] = True
 
         debug("[FILTER] After threshold:", len(filtered))
 
@@ -40,6 +60,11 @@ class ContextBuilder:
         skipped_by_budget = 0
 
         for candidate in filtered:
+            # Enforce the memory-count cap for every candidate,
+            # including zero-token candidates.
+            if len(selected) >= self.max_memories:
+                break
+
             # Get token cost safely
             token_cost = candidate.memory.token_count
             if token_cost is None or token_cost <= 0:
@@ -49,7 +74,7 @@ class ContextBuilder:
             token_cost = int(token_cost) if token_cost else 0
 
             if token_cost == 0:
-                # Can't budget zero-token memories, but still include them
+                # Zero-token memories still count toward max_memories.
                 selected.append(candidate)
                 candidate.diagnostics["selected_reason"] = "score_budget_zero_token"
                 continue
@@ -62,9 +87,6 @@ class ContextBuilder:
             candidate.diagnostics["selected_reason"] = "score_budget"
             selected.append(candidate)
             used_tokens += token_cost
-
-            if len(selected) >= self.max_memories:
-                break
 
         if skipped_by_budget > 0:
             debug(f"[BUDGET] Skipped {skipped_by_budget} memories due to token budget")

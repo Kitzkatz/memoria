@@ -8,9 +8,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from core.logger import debug
+from system._index_sync import sync_indexes_after_bulk_delete
 
 
 class MemoryPruner:
+    # Late-bound by the initializer so lexical/temporal indexes can be
+    # refreshed after pruning. Optional: None disables that step.
+    system = None
+
     def __init__(
         self,
         db,
@@ -65,6 +70,7 @@ class MemoryPruner:
             cutoff_str = cutoff.isoformat()
 
             pruned_count = 0
+            pruned_ids = []
             last_id = 0
 
             # Use a direct cursor for batched fetching
@@ -104,6 +110,7 @@ class MemoryPruner:
 
                         # Remove from embedding cache
                         self.embedding_cache.remove(mem_id)
+                        pruned_ids.append(mem_id)
 
                     pruned_in_batch += 1
                     last_id = mem_id
@@ -118,7 +125,16 @@ class MemoryPruner:
             # If we pruned something and not dry run, rebuild the FAISS index
             if pruned_count > 0 and not dry_run:
                 debug("[MemoryPruner] Rebuilding FAISS index after pruning...")
-                self.vector_store.rebuild_from_db(self.db)
+                self.vector_store.rebuild_from_db(
+                    self.db,
+                    self.embedding_cache,
+                )
+
+            if pruned_ids and not dry_run:
+                try:
+                    sync_indexes_after_bulk_delete(self.system, pruned_ids)
+                except Exception as e:
+                    debug(f"[MemoryPruner] index sync failed: {e}")
 
             elapsed = time.perf_counter() - start_time
             debug(f"[MemoryPruner] Prune scan complete: {pruned_count} pruned, {total} total, {elapsed:.2f}s")

@@ -5,29 +5,19 @@ from typing import List, Dict, Set, Optional, Union
 import time
 
 from core.logger import debug
+from retrieval.tokenizer import tokenize
 
 
 class InvertedIndex:
     def __init__(self, db, tokenizer=None):
         self.db = db
-        self.tokenizer = tokenizer or self._default_tokenizer
+        self.tokenizer = tokenizer or tokenize
         self.index: Dict[str, List[int]] = {}
         self.positional_index: Dict[str, Dict[int, List[int]]] = {}
         self.document_frequency: Dict[str, int] = {}
         self.skip_lists: Dict[str, List[tuple]] = {}
         self._built = False
-
-    @staticmethod
-    def _default_tokenizer(text: str) -> List[str]:
-        """Default tokenizer: lowercase, split on whitespace, strip punctuation."""
-        if not text:
-            return []
-        # Lowercase and split
-        text_lower = text.lower()
-        # Simple punctuation stripping
-        for char in ".,!?;:()\"'":
-            text_lower = text_lower.replace(char, " ")
-        return text_lower.split()
+        self._indexed_ids = set()
 
     def build(self, memory_ids: Optional[List[int]] = None):
         """
@@ -44,6 +34,7 @@ class InvertedIndex:
         self.positional_index.clear()
         self.document_frequency.clear()
         self.skip_lists.clear()
+        self._indexed_ids.clear()
 
         if memory_ids is None:
             rows = self.db.fetch_all()
@@ -60,29 +51,36 @@ class InvertedIndex:
 
         for row in rows:
             mem_id = row["id"]
+            self._indexed_ids.add(int(mem_id))
             text = row.get("normalized_text", row.get("text", ""))
             tokens = self.tokenizer(text)
 
+            seen_terms = set()
             for position, token in enumerate(tokens):
-                # Skip empty tokens
                 if not token:
                     continue
 
-                # Inverted index
+                # One posting per document/term; all occurrences remain in
+                # the positional index for phrase and frequency queries.
                 if token not in self.index:
                     self.index[token] = []
-                self.index[token].append(mem_id)
+                if token not in seen_terms:
+                    self.index[token].append(mem_id)
+                    seen_terms.add(token)
 
-                # Positional index
                 if token not in self.positional_index:
                     self.positional_index[token] = {}
                 if mem_id not in self.positional_index[token]:
                     self.positional_index[token][mem_id] = []
                 self.positional_index[token][mem_id].append(position)
 
-        # Compute document frequencies
+        # Ensure every posting is ordered and contains one entry per document.
+        for term, posting in self.index.items():
+            posting.sort()
+
+        # Compute document frequencies from unique-document postings.
         self.document_frequency = {
-            term: len(set(docs)) for term, docs in self.index.items()
+            term: len(docs) for term, docs in self.index.items()
         }
 
         self._built = True
@@ -91,6 +89,112 @@ class InvertedIndex:
 
         # Build skip pointers automatically
         self.build_skips()
+
+    def add_memory(self, memory) -> bool:
+        """Index one newly inserted database row immediately.
+
+        `memory` may be a row dictionary or a memory ID. Existing IDs are
+        ignored because this operation is intended for a fresh insert; a
+        full `build()` remains the update/reconciliation path.
+        """
+        if isinstance(memory, dict):
+            row = memory
+        else:
+            row = self.db.fetch(memory)
+
+        if not row or row.get("id") is None:
+            return False
+
+        mem_id = int(row["id"])
+        if mem_id in self._indexed_ids:
+            return False
+
+        text = row.get("normalized_text") or row.get("text") or ""
+        tokens = self.tokenizer(text)
+        seen_terms = set()
+
+        for position, token in enumerate(tokens):
+            if not token:
+                continue
+
+            if token not in self.index:
+                self.index[token] = []
+            if token not in seen_terms:
+                bisect.insort(self.index[token], mem_id)
+                seen_terms.add(token)
+
+            positions = self.positional_index.setdefault(token, {})
+            positions.setdefault(mem_id, []).append(position)
+            self.document_frequency[token] = len(self.index[token])
+
+        self._indexed_ids.add(mem_id)
+        self._built = True
+
+        # Refresh skip pointers only for terms changed by this insertion.
+        # Rebuilding every skip list on each store would turn repeated single
+        # inserts into corpus-wide work.
+        skip_interval = 4
+        for token in seen_terms:
+            posting = self.index[token]
+            if len(posting) < skip_interval * 2:
+                self.skip_lists.pop(token, None)
+            else:
+                self.skip_lists[token] = [
+                    (posting[index], index)
+                    for index in range(0, len(posting), skip_interval)
+                ]
+        return bool(tokens)
+
+    def remove_memory(self, memory_id) -> bool:
+        """Drop one document from the index without a full rebuild.
+
+        Returns False when the ID was not indexed. The resulting index is
+        identical to what build() would produce for the remaining rows
+        (postings stay sorted, document frequencies and skip pointers are
+        refreshed for exactly the terms that changed). The document's
+        terms are found by scanning the positional index, O(vocabulary),
+        which is far cheaper than re-tokenising every document.
+        """
+        mem_id = int(memory_id)
+
+        if mem_id not in self._indexed_ids:
+            return False
+
+        skip_interval = 4
+        touched = [
+            term
+            for term, docs in self.positional_index.items()
+            if mem_id in docs
+        ]
+
+        for term in touched:
+            docs = self.positional_index[term]
+            del docs[mem_id]
+
+            posting = self.index.get(term, [])
+            position = bisect.bisect_left(posting, mem_id)
+            if position < len(posting) and posting[position] == mem_id:
+                del posting[position]
+
+            if not posting:
+                self.index.pop(term, None)
+                self.positional_index.pop(term, None)
+                self.document_frequency.pop(term, None)
+                self.skip_lists.pop(term, None)
+                continue
+
+            self.document_frequency[term] = len(posting)
+
+            if len(posting) < skip_interval * 2:
+                self.skip_lists.pop(term, None)
+            else:
+                self.skip_lists[term] = [
+                    (posting[index], index)
+                    for index in range(0, len(posting), skip_interval)
+                ]
+
+        self._indexed_ids.discard(mem_id)
+        return True
 
     def search(self, term: str) -> List[int]:
         """Return document IDs containing the term."""
@@ -143,6 +247,57 @@ class InvertedIndex:
                 return []
 
         return list(candidates)
+
+    def proximity_search(self, phrase_tokens: List[str], max_slop: int = 0) -> Dict[int, int]:
+        """Return matching document IDs mapped to their minimum ordered slop.
+
+        Slop is the number of intervening tokens across the complete phrase.
+        A value of zero is an exact consecutive phrase. Token order is always
+        preserved; this is not an unordered AND query.
+        """
+        if not phrase_tokens or not self._built:
+            return {}
+        try:
+            max_slop = max(0, int(max_slop))
+        except (TypeError, ValueError):
+            max_slop = 0
+
+        postings = [self.positional_index.get(token, {}) for token in phrase_tokens]
+        if any(not posting for posting in postings):
+            return {}
+
+        candidates = set(postings[0])
+        for posting in postings[1:]:
+            candidates.intersection_update(posting)
+            if not candidates:
+                return {}
+
+        matches: Dict[int, int] = {}
+        for doc_id in candidates:
+            positions = [posting[doc_id] for posting in postings]
+            best = max_slop + 1
+            for first in positions[0]:
+                previous = first
+                total_slop = 0
+                valid = True
+                for later_positions in positions[1:]:
+                    offset = bisect.bisect_right(later_positions, previous)
+                    if offset >= len(later_positions):
+                        valid = False
+                        break
+                    current = later_positions[offset]
+                    total_slop += current - previous - 1
+                    if total_slop > max_slop:
+                        valid = False
+                        break
+                    previous = current
+                if valid and total_slop < best:
+                    best = total_slop
+                    if best == 0:
+                        break
+            if best <= max_slop:
+                matches[doc_id] = best
+        return matches
 
     def _has_consecutive(self, pos_lists: List[List[int]]) -> bool:
         """Check if there are consecutive positions across lists."""
@@ -211,9 +366,11 @@ class InvertedIndex:
         if not terms or not self._built:
             return []
 
-        posting_lists = [list(set(self.index.get(term, []))) for term in terms]
-        posting_lists = [pl for pl in posting_lists if pl]
-        if not posting_lists:
+        # Postings must stay sorted for bisect_left below.
+        posting_lists = [sorted(set(self.index.get(term, []))) for term in terms]
+
+        # Boolean AND: a term with no postings means no document can match.
+        if not posting_lists or any(not pl for pl in posting_lists):
             return []
 
         # Sort by length for efficiency
@@ -251,18 +408,25 @@ class InvertedIndex:
             'document_frequency': self.document_frequency,
             'skip_lists': self.skip_lists,
         }
-        with open(filepath, 'w') as f:
+        with open(filepath, 'w', encoding="utf-8") as f:
             json.dump(data, f)
         debug(f"[InvertedIndex] Saved to {filepath}")
 
     def load(self, filepath: str):
         """Load the index from disk."""
-        with open(filepath, 'r') as f:
+        with open(filepath, 'r', encoding="utf-8") as f:
             data = json.load(f)
-        self.index = data['index']
-        self.positional_index = data['positional_index']
-        self.document_frequency = data['document_frequency']
-        self.skip_lists = data.get('skip_lists', {})
+        self.index = {term: [int(mem_id) for mem_id in postings] for term, postings in data['index'].items()}
+        self.positional_index = {
+            term: {int(mem_id): [int(pos) for pos in positions] for mem_id, positions in docs.items()}
+            for term, docs in data['positional_index'].items()
+        }
+        self.document_frequency = {term: int(freq) for term, freq in data['document_frequency'].items()}
+        self.skip_lists = {
+            term: [tuple(int(value) for value in pointer) for pointer in pointers]
+            for term, pointers in data.get('skip_lists', {}).items()
+        }
+        self._indexed_ids = {mem_id for docs in self.positional_index.values() for mem_id in docs}
         self._built = True
         debug(f"[InvertedIndex] Loaded from {filepath}")
 
@@ -274,7 +438,7 @@ class InvertedIndex:
         """Return statistics about the index."""
         return {
             "terms": len(self.index),
-            "documents": len(self.document_frequency),
+            "documents": len(self._indexed_ids),
             "postings": sum(len(v) for v in self.index.values()),
             "skip_lists": len(self.skip_lists),
             "built": int(self._built),

@@ -1,9 +1,12 @@
+
+import json
+import time
+from typing import List, Dict, Optional, Set
+
 from core.logger import debug
 from memory.models import MemoryRecord
 from ranking.models import CandidateRecord
 from cache.config import settings
-import time
-from typing import List, Dict, Optional, Set
 
 
 class RetrievalEngine:
@@ -19,11 +22,21 @@ class RetrievalEngine:
     # -------------------------------------
 
     def _build_memory_record(self, row):
+        tokens = row["tokens"]
+        if isinstance(tokens, str):
+            tokens = json.loads(tokens) if tokens else []
+
+        if not isinstance(tokens, list):
+            raise TypeError(
+                f"Expected tokens to be a list or JSON array string, "
+                f"got {type(tokens).__name__}"
+            )
+
         return MemoryRecord(
             id=row["id"],
             text=row["text"],
             normalized_text=row["normalized_text"],
-            tokens=row["tokens"],
+            tokens=tokens,
             token_count=row["token_count"],
             memory_type=row["memory_type"],
             metadata=row["metadata"],
@@ -42,7 +55,7 @@ class RetrievalEngine:
         """Get embedding from cache, falling back to vector store."""
         embedding = self.embedding_cache.get(mem_id)
         if embedding is None:
-            embedding = self.vector_store.get(mem_id)
+            embedding = self.vector_store.fetch(mem_id)
             if embedding is not None:
                 self.embedding_cache.add(mem_id, embedding)
         return embedding
@@ -69,7 +82,7 @@ class RetrievalEngine:
 
         # Batch fetch missing from vector store
         if missing_ids:
-            vectors = self.vector_store.get_many(missing_ids)
+            vectors = self.vector_store.fetch_many(missing_ids)
             for mem_id, vector in vectors.items():
                 if vector is not None:
                     self.embedding_cache.add(mem_id, vector)
@@ -101,6 +114,7 @@ class RetrievalEngine:
                 CandidateRecord(
                     memory=memory,
                     distance=float(dist),
+                    retrieval_score=1.0 / (1.0 + float(dist)),
                     embedding=embedding,
                     graph_hit=False
                 )
@@ -260,3 +274,4 @@ class RetrievalEngine:
         debug(f"[TIMING] TOTAL retrieve: {total_ms:.2f}ms - {len(candidates)} total candidates")
 
         return candidates
+

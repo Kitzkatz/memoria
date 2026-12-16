@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Memory Daemon — GUI</title>
+    <title>Memoria — GUI</title>
+    <!-- MEMORIA_AUTH_CONFIG -->
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -118,6 +119,14 @@
     </style>
 </head>
 <body>
+    <section id="auth-panel" hidden style="margin:0 0 1.5rem;padding:1rem;border:1px solid #30363d;border-radius:8px;background:#161b22">
+        <label for="api-key">Memoria API key required for this server</label>
+        <div style="display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap">
+            <input id="api-key" type="password" autocomplete="current-password" placeholder="Enter API key" style="flex:1;min-width:200px;padding:.65rem;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px" />
+            <button id="save-api-key" type="button" style="padding:.65rem 1rem">Use key for this tab</button>
+        </div>
+        <p id="api-key-status" role="status" style="margin-top:.5rem;color:#8b949e;font-size:.85rem"></p>
+    </section>
     <h1>🧠 Memory Daemon</h1>
     <p class="subtitle">Local‑first cognitive memory for LLMs</p>
 
@@ -157,7 +166,7 @@
         
         <div class="ingest-box">
             <h3>Code</h3>
-            <input type="text" id="codePathInput" placeholder="Directory path (e.g., /home/cats/projects/my_code)" />
+            <input type="text" id="codePathInput" placeholder="Directory path (e.g., /path/to/my_code)" />
             <input type="number" id="codeMaxFiles" placeholder="Max files (default: 1000)" value="1000" />
             <button onclick="doIngestCode()">Ingest Code</button>
             <div id="codeStatus" class="ingest-status"></div>
@@ -165,7 +174,7 @@
 
         <div class="ingest-box">
             <h3>PDF</h3>
-            <input type="text" id="pdfPathInput" placeholder="File path (e.g., /home/cats/documents/research.pdf)" />
+            <input type="text" id="pdfPathInput" placeholder="File path (e.g., /path/to/research.pdf)" />
             <input type="number" id="pdfMaxPages" placeholder="Max pages (default: 100)" value="100" />
             <button onclick="doIngestPDF()">Ingest PDF</button>
             <div id="pdfStatus" class="ingest-status"></div>
@@ -173,6 +182,33 @@
     </div>
 
     <script>
+        const authPanel = document.getElementById('auth-panel');
+        const apiKeyInput = document.getElementById('api-key');
+        const apiKeyStatus = document.getElementById('api-key-status');
+        if (window.MEMORIA_AUTH_REQUIRED) {
+            authPanel.hidden = false;
+            apiKeyInput.value = sessionStorage.getItem('memoria_api_key') || '';
+            apiKeyStatus.textContent = apiKeyInput.value
+                ? 'A key is saved for this tab. Requests will verify it with the server.'
+                : 'Enter the key configured by the server administrator.';
+        }
+        document.getElementById('save-api-key').addEventListener('click', () => {
+            const key = apiKeyInput.value.trim();
+            if (key) {
+                sessionStorage.setItem('memoria_api_key', key);
+                apiKeyStatus.textContent = 'Key saved for this tab.';
+            } else {
+                sessionStorage.removeItem('memoria_api_key');
+                apiKeyStatus.textContent = 'Key cleared.';
+            }
+        });
+        async function apiFetch(url, options = {}) {
+            const headers = new Headers(options.headers || {});
+            const key = sessionStorage.getItem('memoria_api_key');
+            if (key) headers.set('X-API-Key', key);
+            return fetch(url, { ...options, headers });
+        }
+
         const API_BASE = window.location.origin;
 
         // --- Query ---
@@ -190,7 +226,7 @@
             statsDiv.innerHTML = '';
 
             try {
-                const resp = await fetch(`${API_BASE}/query`, {
+                const resp = await apiFetch(`${API_BASE}/query`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ query })
@@ -254,7 +290,7 @@
             toast.style.display = 'none';
 
             try {
-                const resp = await fetch(`${API_BASE}/store`, {
+                const resp = await apiFetch(`${API_BASE}/store`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ text })
@@ -289,7 +325,7 @@
             responseDiv.style.color = '#8b949e';
 
             try {
-                const resp = await fetch(`${API_BASE}/chat`, {
+                const resp = await apiFetch(`${API_BASE}/chat`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ prompt })
@@ -322,7 +358,7 @@
             statusDiv.style.color = '#8b949e';
 
             try {
-                const resp = await fetch('/ingest_code', {
+                const resp = await apiFetch('/ingest_code', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ directory, max_files })
@@ -355,7 +391,7 @@
             statusDiv.style.color = '#8b949e';
 
             try {
-                const resp = await fetch('/ingest_pdf', {
+                const resp = await apiFetch('/ingest_pdf', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ filepath, max_pages })

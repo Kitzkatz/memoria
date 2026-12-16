@@ -37,7 +37,12 @@ class SignalRegistry:
     """
 
     def __init__(self, registry_path: Optional[str] = None):
-        self._path = Path(registry_path or DEFAULT_REGISTRY_PATH)
+        configured_path = registry_path or getattr(
+            settings, "SIGNAL_REGISTRY_PATH", str(DEFAULT_REGISTRY_PATH)
+        )
+        self._path = Path(configured_path)
+        if not self._path.is_absolute() and not self._path.exists():
+            self._path = Path(__file__).parent / self._path.name
         self._weights = {}
         self._per_type = {}
         self._costs = {}
@@ -63,7 +68,7 @@ class SignalRegistry:
                 "Please ensure ranking/signal_registry.json exists."
             )
 
-        with open(self._path, "r") as f:
+        with open(self._path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
         self._version = data.get("version", "1.0")
@@ -154,7 +159,7 @@ class SignalRegistry:
                 "per_type": self._per_type.get(name, {}),
             }
 
-        with open(save_path, "w") as f:
+        with open(save_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
     # -------------------------
@@ -304,7 +309,7 @@ class SignalRegistry:
     def load(self, path: Optional[str] = None) -> None:
         """Load the registry from a JSON file."""
         load_path = Path(path or self._path)
-        with open(load_path, "r") as f:
+        with open(load_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         self.from_dict(data)
 

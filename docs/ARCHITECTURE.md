@@ -1,266 +1,71 @@
-## `docs/03_system_architecture.md` — System Architecture
+# Memoria architecture
 
-```markdown
-# System Architecture
+This document describes the main architectural boundaries visible in the source tree. It is an implementation-oriented overview, not a claim that every subsystem is enabled in every run.
 
-Memory Daemon V4 is a layered system designed for local-first, LLM-agnostic memory.
+## 1. Core system
 
-Each layer is independent and composable.
+Memoria separates persistence, ingestion, retrieval, routing, ranking, and orchestration so retrieval strategies can evolve without binding the stored memory representation to one search method.
 
----
-
-## Layer Overview
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                                                                 │
-│                     ┌─────────────────┐                        │
-│                     │   Generation    │                        │
-│                     │  (LLM output)   │                        │
-│                     └────────┬────────┘                        │
-│                              │                                 │
-│                     ┌────────▼────────┐                        │
-│                     │    Reasoning    │                        │
-│                     │  (goals, plans) │                        │
-│                     └────────┬────────┘                        │
-│                              │                                 │
-│                     ┌────────▼────────┐                        │
-│                     │    Ranking      │                        │
-│                     │ (signals, MMR)  │                        │
-│                     └────────┬────────┘                        │
-│                              │                                 │
-│                     ┌────────▼────────┐                        │
-│                     │   Retrieval     │                        │
-│                     │ (FAISS, BM25)   │                        │
-│                     └────────┬────────┘                        │
-│                              │                                 │
-│                     ┌────────▼────────┐                        │
-│                     │     Memory      │                        │
-│                     │  (storage, DB)  │                        │
-│                     └─────────────────┘                        │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+```text
+Client / CLI / Hub / MCP
+          |
+     Memory interface
+          |
+   Controller + storage
+          |
+  Ingestion / embedding
+          |
+  Persistent DB + indexes
+          |
+       Query path
+          |
+ Query processing / routing
+          |
+ Retrieval workers / Blackboard
+          |
+      Fusion + ranking
+          |
+       Results
 ```
 
----
+The exact call path depends on the entry point and configuration.
 
-## Layer 1: Memory Layer
+## 2. Retrieval workers
 
-**Responsibility:** Store, retrieve, and manage memory objects.
+The repository contains multiple retrieval paths, including FAISS semantic retrieval, BM25 and FTS5 lexical retrieval, graph retrieval, phrase and attribute retrieval, temporal retrieval, fusion, and second-pass/reranking components.
 
-**Components:**
+Worker selection is supported by benchmark adapters through `--retrieval-mode worker:<name>` and `--retrieval-mode workers:<name1,name2,...>`. Adapter-specific prerequisites still apply. Some workers are not standalone; consult [benchmark worker modes](benchmark_worker_modes.md).
 
-| Component | Purpose |
-|-----------|---------|
-| `MemoryDB` | SQLite backend with WAL and full-text search |
-| `VectorStore` | FAISS index for semantic search |
-| `EmbeddingCache` | In-memory cache for vectors |
-| `Graph` | Numpy-based graph for entity relationships |
-| `MemoryPruner` | Background cleanup of stale memories |
-| `RelevanceManager` | Tracks query frequency and feedback |
+## 3. Blackboard and scheduler
 
-**Key Interfaces:**
+The Blackboard provides shared execution state for workers. The scheduler coordinates worker execution, completion policies, deadlines, and cleanup. This allows independent retrieval components to publish results without forcing each worker to know the implementation details of the others.
 
-```python
-db.insert(record)          # Store a memory
-db.fetch_many(ids)         # Batch retrieve
-vector_store.search(vec)   # Semantic search
-graph.neighbors(entity)    # Relationship traversal
+## 4. Storage
+
+Persistence and retrieval indexes have distinct responsibilities. SQLite-backed records and metadata are used alongside vector and retrieval-specific indexes. Cache scope and dataset identity matter: benchmark adapters must keep their active database, vector index, embedding cache, feedback, and relevance state aligned to the dataset being evaluated.
+
+## 5. Plugins
+
+The plugin system exposes extension points across retrieval, ranking, query processing, routing, ingestion, storage, lifecycle, scheduling, evaluation, and feedback. Plugins can be discovered or explicitly activated according to the configured plugin policy.
+
+```bash
+memory plugin create
 ```
 
-**Design Decisions:**
+## 6. Distributed embedding boundary
 
-- SQLite for portability and local-first
-- FAISS for fast vector search on CPU
-- Numpy graph for fast entity relationships
-- Soft delete (tombstone) instead of hard delete
+Distributed embedding is deliberately placed behind the embedder interface. The ingestion process submits text chunks and receives vectors in original input order. The coordinator remains responsible for the Memoria process and persistence path; remote workers do not write to the coordinator's database or FAISS index.
 
----
+See [Distributed embedding](DISTRIBUTED.md).
 
-## Layer 2: Retrieval Layer
+## 7. Operational boundary
 
-**Responsibility:** Find relevant memories for a query.
+The Hub orchestrates existing adapters as subprocesses. MemClamp supplies resource gates and release hooks to callers that integrate it. The `perf/` package estimates encoder operation counts and reports throughput/utilization estimates.
 
-**Components:**
+These components are adjacent to the core engine but do not replace its storage or retrieval responsibilities.
 
-| Component | Purpose |
-|-----------|---------|
-| `QueryProcessor` | Normalize, tokenize, extract entities |
-| `RetrievalEngine` | Orchestrates multi-strategy retrieval |
-| `InvertedIndex` | Keyword and phrase search |
-| `BM25` | Lexical ranking |
-| `ShardManager` | Type-based sharding |
-| `Router` | Routes query to appropriate workers |
+## 8. Compatibility notes (2.0.0)
 
-**Retrieval Strategies:**
+2.0.0 adds the Hub, mass ingestion, MemClamp, distributed embedding, performance instrumentation, the pure FTS5 worker and generic ranked-retrieval evaluation **around** the existing engine. The retrieval, ranking, blackboard and storage code paths are unchanged, and every new subsystem is either off by default (`DIST_ENABLED`) or reproduces the previous behaviour with default settings (`MEMCLAMP_*`, `PERF_*`).
 
-| Strategy | When Used | Source |
-|----------|-----------|--------|
-| FAISS | Semantic similarity | Vector embeddings |
-| BM25 | Keyword overlap | Inverted index |
-| Graph | Entity relationships | Numpy graph |
-| Phrase | Exact phrase matches | Positional index |
-| Attribute | Subject-attribute facts | Metadata extraction |
-
-**Execution Model:**
-
-- All strategies run in parallel
-- Results are merged and deduplicated
-- Type routing selects which strategies to use per query
-
----
-
-## Layer 3: Ranking Layer
-
-**Responsibility:** Score and rank retrieved candidates.
-
-**Components:**
-
-| Component | Purpose |
-|-----------|---------|
-| `MemoryRanker` | Core scoring with 10+ signals |
-| `ScoreNormalizer` | Z-score normalization |
-| `AttributeBooster` | Boost based on attribute matches |
-| `MMRReranker` | Diversity re-ranking |
-| `ScoreFinalizer` | Final confidence score |
-
-**Signals:**
-
-| Signal | Weight | Description |
-|--------|--------|-------------|
-| Semantic | 0.21 | Cosine similarity from FAISS |
-| Entity | 0.18 | Entity overlap score |
-| Subject | 0.16 | Subject match |
-| Attribute | 0.12 | Attribute match |
-| Token | 0.07 | Token overlap |
-| TF-IDF | 0.06 | Term frequency score |
-| BM25 | 0.09 | BM25 relevance |
-| Importance | 0.05 | Memory importance |
-| Recency | 0.03 | Age decay |
-| Feedback | 0.03 | User feedback |
-
-**Pipeline:**
-
-```
-Raw Candidates
-    ↓
-Ranker (signal scores)
-    ↓
-Normalizer (Z-score)
-    ↓
-Attribute Booster (boost)
-    ↓
-BM25 Scoring (lexical)
-    ↓
-Finalizer (confidence)
-    ↓
-Context Builder (token budget)
-    ↓
-MMR (diversity)
-    ↓
-Ranked Results
-```
-
----
-
-## Layer 4: Reasoning Layer
-
-**Responsibility:** Active reasoning over memory. V4 feature.
-
-**Components:**
-
-| Component | Status | Purpose |
-|-----------|--------|---------|
-| Goals | ✅ Complete | Active objectives to pursue |
-| Blackboard | ✅ Complete | Shared state for reasoning |
-| Task Scheduler | ✅ Complete | Parallel execution |
-| Reasoning Nodes | 🔄 In Progress | Atomic reasoning units |
-| Computation Graph | 🔄 In Progress | Flow of reasoning |
-| Planner | 🔜 Planned | Maps goals to graphs |
-| Execution Queue | 🔜 Planned | Manages pending work |
-
-**Reasoning Flow:**
-
-```
-User Prompt
-    ↓
-Planner (maps goal → graph)
-    ↓
-Execution Queue (schedules work)
-    ↓
-Task Scheduler (parallel execution)
-    ↓
-Reasoning Nodes (atomic operations)
-    ↓
-Blackboard (shared results)
-    ↓
-Response (synthesized output)
-```
-
----
-
-## Layer 5: Generation Layer
-
-**Responsibility:** Generate human-readable responses.
-
-**Components:**
-
-| Component | Purpose |
-|-----------|---------|
-| `MemoryController` | Unified API for all operations |
-| `LLMAdapter` | LLM-agnostic chat interface |
-| `ContextBuilder` | Token-aware context assembly |
-| `MemoryInterface` | Shared interface for all clients |
-
-**Features:**
-
-- LLM-agnostic — swap models via config
-- Context-aware — uses retrieved memories
-- Token budgeting — respects context window
-- Chat history — maintains conversation state
-
----
-
-## Data Flow Summary
-
-```
-1. User asks a question
-2. QueryProcessor normalizes and extracts entities
-3. Router selects retrieval strategy
-4. Workers run in parallel (FAISS, BM25, Graph)
-5. Results merged and deduplicated
-6. Ranker scores all candidates
-7. MMR reranks for diversity
-8. ContextBuilder selects within token budget
-9. LLM generates response
-10. Feedback loop records behavior
-```
-
----
-
-## Cross-Cutting Concerns
-
-| Concern | Implementation |
-|---------|----------------|
-| Performance | Parallel workers, batching, caching |
-| Memory | LRU cache, pruning, compaction |
-| Observability | Flight recorder, timing logs |
-| Thread Safety | RLock, atomic operations |
-| Persistence | Atomic writes, WAL |
-| Testing | Benchmark suite, regression tests |
-
----
-
-## See Also
-
-- `02_project_overview.md` — High-level project intro
-- `04_Dataflow.md` — Detailed data flow diagrams
-- `05_Design_Principles.md` — Design decisions explained
-- `v4.md` — V4 reasoning infrastructure
-```
-
----
-
-## Next?
-
-Want to tackle `project_manifesto.md` next? That's the vision doc.
+The ingestion, sharding, codebook and recovery logic that previously lived inside a benchmark-specific adapter is now general-purpose: `massingest/` drives it and `retrieval/dataset_shards/backend.py` (`DatasetShardBackend`) is the single durable-shard implementation. See [Mass ingestion](MASS_INGEST.md) and the [2.0.0 changelog](CHANGELOG_2.0.0.md).

@@ -1,30 +1,72 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from cache.config import settings
+from db.crud import _transaction
+from db.schema import TYPE_TABLES
 
 
-def touch(conn, mem_id, delta_importance=0.01):
-    """Update last_accessed and boost importance."""
-    with conn:
+def _sync_shadow_importance(conn, mem_id=None):
+    """
+    Copy importance from the canonical `memories` row into the typed shadow
+    tables (memories_<type>), which fetch_many_by_type() orders by.
+    """
+    for table in TYPE_TABLES:
+        if mem_id is None:
+            conn.execute(f"""
+                UPDATE memories_{table}
+                SET importance = (SELECT m.importance FROM memories m
+                                  WHERE m.id = memories_{table}.id)
+                WHERE EXISTS (SELECT 1 FROM memories m
+                              WHERE m.id = memories_{table}.id
+                                AND m.importance != memories_{table}.importance)
+            """)
+        else:
+            conn.execute(f"""
+                UPDATE memories_{table}
+                SET importance = (SELECT m.importance FROM memories m
+                                  WHERE m.id = memories_{table}.id)
+                WHERE id = ?
+            """, (int(mem_id),))
+
+
+def touch(conn, mem_id, delta_importance=None):
+    """Update last_accessed and boost importance (capped at 1.0)."""
+    if delta_importance is None:
+        delta_importance = float(getattr(settings, "IMPORTANCE_DELTA", 0.01))
+    with _transaction(conn):
         conn.execute("""
             UPDATE memories
             SET
                 last_accessed = ?,
-                importance = importance + ?
+                importance = MIN(1.0, importance + ?)
             WHERE id = ?
         """, (
             datetime.now(timezone.utc).isoformat(),
             delta_importance,
             int(mem_id)
         ))
+        _sync_shadow_importance(conn, mem_id)
 
 
-def decay_memories(conn, decay_rate=0.001):
-    """Decay importance of old memories."""
-    with conn:
+def decay_memories(conn, decay_rate=None, decay_days=None):
+    """Decay importance of memories not accessed within the configured age."""
+    if decay_rate is None:
+        decay_rate = float(getattr(settings, "MEMORY_DECAY_RATE", 0.001))
+    if decay_days is None:
+        decay_days = max(1, int(getattr(settings, "MEMORY_DECAY_DAYS", 30)))
+    # Timestamps are stored as ISO-8601 with a 'T'; compare against a cutoff in
+    # the same format (SQLite's datetime() uses a space and skews by a day).
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=decay_days)).isoformat()
+    with _transaction(conn):
         conn.execute("""
             UPDATE memories
-            SET importance = MAX(0.1, importance - ?)
-            WHERE last_accessed < datetime('now', '-1 day')
-        """, (decay_rate,))
+            SET importance = CASE
+                WHEN importance > 0.1 THEN MAX(0.1, importance - ?)
+                ELSE importance
+            END
+            WHERE COALESCE(last_accessed, created_at) < ?
+        """, (decay_rate, cutoff))
+        _sync_shadow_importance(conn)
 
 
 def schema(conn):

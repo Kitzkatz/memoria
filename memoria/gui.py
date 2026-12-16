@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-Memory Daemon GUI — web-based interface with FastAPI.
+Memoria GUI — web-based interface with FastAPI.
 Runs on port 5000 by default.
 """
 
 import os
+import hmac
 from pathlib import Path
 from datetime import date
 
-from fastapi import FastAPI, Request, Query
+from fastapi import FastAPI, Request, Query, Depends, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
 from shared.memory_interface import MemoryInterface
 from core.logger import info, debug, error
+from _version import __version__
 
 # Signal registry (optional)
 try:
@@ -25,7 +27,7 @@ except ImportError:
 
 # Query history (optional)
 try:
-    from memory.query_history import get_query_history
+    from memory.query_history import QueryHistory
     HAS_QUERY_HISTORY = True
 except ImportError:
     HAS_QUERY_HISTORY = False
@@ -35,21 +37,76 @@ BASE_DIR = Path(__file__).parent.absolute()
 TEMPLATES_DIR = BASE_DIR / "templates"
 
 app = FastAPI(
-    title="Memory Daemon GUI",
-    version="4.5",
-    description="Web interface for Memory Daemon"
+    title="Memoria GUI",
+    version=__version__,
+    description="Web interface for Memoria"
 )
+
+# --------------------------------------------------
+# Access control helpers
+# --------------------------------------------------
+
+def require_api_key(request: Request):
+    """
+    Optional API-key check. Enforced only when MEMORIA_API_KEY is set, so
+    default local behaviour is unchanged. Clients send it as X-API-Key.
+    """
+    expected = os.environ.get("MEMORIA_API_KEY")
+    if not expected:
+        return
+    supplied = request.headers.get("x-api-key")
+    if not supplied:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+
+    if not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+def _ingest_roots():
+    """Directories ingestion may read from (MEMORIA_INGEST_ROOTS, default: cwd)."""
+    raw = os.environ.get("MEMORIA_INGEST_ROOTS")
+    if raw:
+        roots = [r for r in raw.split(os.pathsep) if r.strip()]
+    else:
+        roots = [os.getcwd()]
+    return [os.path.realpath(r) for r in roots]
+
+
+def _path_allowed(path: str) -> bool:
+    """True if the resolved path (symlinks followed) is inside an allowed root."""
+    try:
+        real = os.path.realpath(path)
+        for root in _ingest_roots():
+            if os.path.commonpath([real, root]) == root:
+                return True
+    except (ValueError, OSError):
+        pass
+    return False
+
+
+def _forbidden_path_response():
+    return JSONResponse(
+        {"error": "Path is outside the allowed ingest roots (set MEMORIA_INGEST_ROOTS)"},
+        status_code=403,
+    )
+
 
 # Direct interface
 memory = None
+query_history = None
 
 @app.on_event("startup")
 async def startup():
-    global memory
+    global memory, query_history
+
     memory = MemoryInterface()
+
+    if HAS_QUERY_HISTORY:
+        query_history = QueryHistory()
+
     info("[GUI] Memory interface initialized", category="gui")
-
-
 # --------------------------------------------------
 # Root / GUI
 # --------------------------------------------------
@@ -59,8 +116,14 @@ async def gui(request: Request):
     """Serve the main GUI interface."""
     html_path = TEMPLATES_DIR / "index.html"
     try:
-        with open(html_path, "r") as f:
+        with open(html_path, "r", encoding="utf-8") as f:
             html = f.read()
+        auth_config = (
+            "<script>window.MEMORIA_AUTH_REQUIRED = "
+            + ("true" if bool(os.environ.get("MEMORIA_API_KEY")) else "false")
+            + ";</script>"
+        )
+        html = html.replace("<!-- MEMORIA_AUTH_CONFIG -->", auth_config)
         return HTMLResponse(html)
     except FileNotFoundError:
         error("[GUI] index.html not found", category="gui")
@@ -68,7 +131,7 @@ async def gui(request: Request):
             f"""
             <html>
             <body>
-                <h1>Memory Daemon GUI</h1>
+                <h1>Memoria GUI</h1>
                 <p>GUI template not found. Please ensure templates/index.html exists.</p>
                 <p>Looking in: {TEMPLATES_DIR}</p>
                 <p>Status: Running</p>
@@ -82,7 +145,7 @@ async def gui(request: Request):
 # API Endpoints
 # --------------------------------------------------
 
-@app.post("/query")
+@app.post("/query", dependencies=[Depends(require_api_key)])
 async def query(request: Request):
     """Query the memory system."""
     try:
@@ -100,7 +163,7 @@ async def query(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/store")
+@app.post("/store", dependencies=[Depends(require_api_key)])
 async def store(request: Request):
     """Store a single memory."""
     try:
@@ -118,7 +181,7 @@ async def store(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/store_many")
+@app.post("/store_many", dependencies=[Depends(require_api_key)])
 async def store_many(request: Request):
     """Store multiple memories from a JSON list."""
     try:
@@ -136,7 +199,7 @@ async def store_many(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/chat")
+@app.post("/chat", dependencies=[Depends(require_api_key)])
 async def chat(request: Request):
     """Chat with the memory system using LLM."""
     try:
@@ -156,7 +219,7 @@ async def chat(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/ingest_code")
+@app.post("/ingest_code", dependencies=[Depends(require_api_key)])
 async def ingest_code(request: Request):
     """Ingest a codebase from a directory."""
     try:
@@ -166,6 +229,9 @@ async def ingest_code(request: Request):
 
         if not directory:
             return JSONResponse({"error": "No directory provided"}, status_code=400)
+
+        if not _path_allowed(directory):
+            return _forbidden_path_response()
 
         if not os.path.exists(directory):
             return JSONResponse({"error": "Directory does not exist"}, status_code=400)
@@ -181,10 +247,10 @@ async def ingest_code(request: Request):
 
     except Exception as e:
         error(f"[GUI] Ingest code error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "Ingestion failed; see server log"}, status_code=500)
 
 
-@app.post("/ingest_pdf")
+@app.post("/ingest_pdf", dependencies=[Depends(require_api_key)])
 async def ingest_pdf(request: Request):
     """Ingest a PDF file."""
     try:
@@ -194,6 +260,9 @@ async def ingest_pdf(request: Request):
 
         if not filepath:
             return JSONResponse({"error": "No filepath provided"}, status_code=400)
+
+        if not _path_allowed(filepath):
+            return _forbidden_path_response()
 
         if not os.path.exists(filepath):
             return JSONResponse({"error": "File does not exist"}, status_code=400)
@@ -205,10 +274,10 @@ async def ingest_pdf(request: Request):
 
     except Exception as e:
         error(f"[GUI] Ingest PDF error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "Ingestion failed; see server log"}, status_code=500)
 
 
-@app.post("/set_goal")
+@app.post("/set_goal", dependencies=[Depends(require_api_key)])
 async def set_goal(request: Request):
     """Set a new goal."""
     try:
@@ -228,7 +297,7 @@ async def set_goal(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.get("/list_goals")
+@app.get("/list_goals", dependencies=[Depends(require_api_key)])
 async def list_goals(status: str = None):
     """List all goals, optionally filtered by status."""
     try:
@@ -245,7 +314,7 @@ async def list_goals(status: str = None):
 # Signals Endpoints
 # --------------------------------------------------
 
-@app.get("/signals")
+@app.get("/signals", dependencies=[Depends(require_api_key)])
 async def get_signals(memory_type: str = Query("general", description="Memory type")):
     """Get active signals for a memory type."""
     if not HAS_SIGNAL_REGISTRY:
@@ -279,7 +348,7 @@ async def get_signals(memory_type: str = Query("general", description="Memory ty
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/signals/toggle")
+@app.post("/signals/toggle", dependencies=[Depends(require_api_key)])
 async def toggle_signal(request: Request):
     """Toggle a signal on/off."""
     if not HAS_SIGNAL_REGISTRY:
@@ -314,7 +383,7 @@ async def toggle_signal(request: Request):
                 status = "enabled"
 
         # Clear router cache
-        from ranking.signal_router import SignalRouter
+        
         router = SignalRouter(registry)
         router.clear_cache()
 
@@ -330,164 +399,74 @@ async def toggle_signal(request: Request):
 
 
 # --------------------------------------------------
-# Query History Endpoints (NEW)
+# Query History Endpoints
 # --------------------------------------------------
 
-@app.get("/history")
+@app.get("/history", dependencies=[Depends(require_api_key)])
 async def get_history(
-    query_text: str = Query(None, description="Search by query text"),
-    start_date: str = Query(None, description="Start date (YYYY-MM-DD)"),
-    end_date: str = Query(None, description="End date (YYYY-MM-DD)"),
-    query_type: str = Query(None, description="Filter by query type"),
-    min_results: int = Query(None, description="Minimum number of results"),
-    max_results: int = Query(None, description="Maximum number of results"),
-    min_score: float = Query(None, description="Minimum score threshold"),
-    limit: int = Query(20, description="Maximum entries to return")
+    mode: str = Query("recent", description="History view: recent, frequent, context, previous"),
+    limit: int = Query(10, description="Maximum entries to return")
 ):
-    """Search query history."""
-    if not HAS_QUERY_HISTORY:
+    """Access query history using the current QueryHistory interface."""
+    if not HAS_QUERY_HISTORY or query_history is None:
         return JSONResponse({"error": "Query history not available"}, status_code=501)
 
     try:
-        history = get_query_history()
-        entries = history.search(
-            query_text=query_text,
-            start_date=start_date,
-            end_date=end_date,
-            query_type=query_type,
-            min_results=min_results,
-            max_results=max_results,
-            min_score=min_score,
-            limit=limit
+        if limit <= 0:
+            return JSONResponse(
+                {"error": "Limit must be greater than 0"},
+                status_code=400
+            )
+
+        mode = mode.lower()
+
+        if mode == "recent":
+            entries = query_history.get_recent(n=limit)
+            return {
+                "mode": "recent",
+                "count": len(entries),
+                "entries": entries,
+            }
+
+        if mode == "frequent":
+            queries = query_history.get_frequent(n=limit)
+            return {
+                "mode": "frequent",
+                "count": len(queries),
+                "queries": queries,
+            }
+
+        if mode == "context":
+            queries = query_history.get_context()
+            return {
+                "mode": "context",
+                "count": len(queries),
+                "queries": queries,
+            }
+
+        if mode == "previous":
+            previous = query_history.get_previous_query()
+            return {
+                "mode": "previous",
+                "query": previous,
+            }
+
+        return JSONResponse(
+            {
+                "error": f"Unknown history mode: {mode}",
+                "available": ["recent", "frequent", "context", "previous"],
+            },
+            status_code=400
         )
-        return {
-            "count": len(entries),
-            "entries": entries
-        }
+
     except Exception as e:
-        error(f"[GUI] History search error: {e}", category="gui")
+        error(f"[GUI] History error: {e}", category="gui")
         return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.get("/history/{entry_id}")
-async def get_history_entry(entry_id: str):
-    """Get a specific history entry by ID."""
-    if not HAS_QUERY_HISTORY:
-        return JSONResponse({"error": "Query history not available"}, status_code=501)
-
-    try:
-        history = get_query_history()
-        entry = history.get_by_id(entry_id)
-        if not entry:
-            return JSONResponse({"error": "Entry not found"}, status_code=404)
-        return entry
-    except Exception as e:
-        error(f"[GUI] History entry error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.get("/history/diff")
-async def history_diff(id1: str = Query(..., description="First entry ID"), 
-                       id2: str = Query(..., description="Second entry ID")):
-    """Get diff between two history entries."""
-    if not HAS_QUERY_HISTORY:
-        return JSONResponse({"error": "Query history not available"}, status_code=501)
-
-    try:
-        history = get_query_history()
-        diff_result = history.diff(id1, id2)
-        if "error" in diff_result:
-            return JSONResponse(diff_result, status_code=404)
-        return diff_result
-    except Exception as e:
-        error(f"[GUI] History diff error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.get("/history/export")
-async def history_export(
-    format: str = Query("json", description="Export format (json, csv, markdown)"),
-    limit: int = Query(100, description="Number of entries to export"),
-    output: str = Query(None, description="Output filename (optional)")
-):
-    """Export history entries."""
-    if not HAS_QUERY_HISTORY:
-        return JSONResponse({"error": "Query history not available"}, status_code=501)
-
-    try:
-        history = get_query_history()
-        entries = history.get_recent(limit=limit)
-        
-        if not entries:
-            return JSONResponse({"error": "No entries to export"}, status_code=404)
-        
-        content = history.export(entries, format=format)
-        
-        # Set appropriate content type
-        content_types = {
-            "json": "application/json",
-            "csv": "text/csv",
-            "markdown": "text/markdown"
-        }
-        
-        response = JSONResponse({
-            "format": format,
-            "count": len(entries),
-            "content": content
-        })
-        
-        # If output filename provided, return as attachment
-        if output:
-            response.headers["Content-Disposition"] = f"attachment; filename={output}"
-            response.headers["Content-Type"] = content_types.get(format, "text/plain")
-        
-        return response
-        
-    except Exception as e:
-        error(f"[GUI] History export error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.get("/history/stats")
-async def history_stats():
-    """Get query history statistics."""
-    if not HAS_QUERY_HISTORY:
-        return JSONResponse({"error": "Query history not available"}, status_code=501)
-
-    try:
-        history = get_query_history()
-        stats = history.get_stats()
-        return stats
-    except Exception as e:
-        error(f"[GUI] History stats error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.delete("/history")
-async def history_clear(older_than_days: int = Query(None, description="Clear entries older than N days")):
-    """Clear query history."""
-    if not HAS_QUERY_HISTORY:
-        return JSONResponse({"error": "Query history not available"}, status_code=501)
-
-    try:
-        history = get_query_history()
-        if older_than_days:
-            count = history.clear(older_than_days=older_than_days)
-            message = f"Cleared {count} entries older than {older_than_days} days"
-        else:
-            count = history.clear()
-            message = f"Cleared {count} entries"
-        return {"cleared": count, "message": message}
-    except Exception as e:
-        error(f"[GUI] History clear error: {e}", category="gui")
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
 # --------------------------------------------------
 # Auto-Store Endpoints (NEW)
 # --------------------------------------------------
 
-@app.get("/settings/auto-store")
+@app.get("/settings/auto-store", dependencies=[Depends(require_api_key)])
 async def get_auto_store_settings():
     """Get current auto-store settings."""
     from cache.config import settings
@@ -499,7 +478,7 @@ async def get_auto_store_settings():
     }
 
 
-@app.post("/settings/auto-store")
+@app.post("/settings/auto-store", dependencies=[Depends(require_api_key)])
 async def update_auto_store_settings(request: Request):
     """Update auto-store settings."""
     from cache.config import settings
@@ -551,7 +530,7 @@ async def update_auto_store_settings(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/settings/auto-store/toggle")
+@app.post("/settings/auto-store/toggle", dependencies=[Depends(require_api_key)])
 async def toggle_auto_store(request: Request):
     """Toggle auto-store on/off."""
     from cache.config import settings
@@ -589,41 +568,47 @@ async def health():
         if memory is None:
             return {
                 "status": "initializing",
-                "version": "4.5",
-                "service": "Memory Daemon GUI",
+                "version": __version__,
+                "service": "Memoria GUI",
             }
-        return {
+        payload = {
             "status": "ok",
-            "version": "4.5",
-            "service": "Memory Daemon GUI",
-            "memory_count": memory.controller.db.count(),
+            "version": __version__,
+            "service": "Memoria GUI",
+            "memory_count": memory.controller.system.db.count(),
             "signals_available": HAS_SIGNAL_REGISTRY,
             "query_history_available": HAS_QUERY_HISTORY,
         }
+
+        vector_store = getattr(memory.controller.system, "vector_store", None)
+        if vector_store is not None:
+            if getattr(vector_store, "needs_rebuild", False):
+                payload["vector_needs_rebuild"] = True
+            if getattr(vector_store, "last_save_error", None):
+                payload["vector_last_save_error"] = vector_store.last_save_error
+
+        return payload
     except Exception as e:
         return {
             "status": "degraded",
-            "version": "4.5",
+            "version": __version__,
             "error": str(e),
         }
 
 
-@app.get("/stats")
+@app.get("/stats", dependencies=[Depends(require_api_key)])
 async def stats():
     """Get system statistics."""
     try:
         stats_data = {
-            "memory_count": memory.controller.db.count(),
-            "version": "4.5",
+            "memory_count": memory.controller.system.db.count(),
+            "version": __version__,
             "goals": len(memory.list_goals()),
             "signals_available": HAS_SIGNAL_REGISTRY,
             "query_history_available": HAS_QUERY_HISTORY,
         }
         
-        # Add query history stats if available
-        if HAS_QUERY_HISTORY:
-            history = get_query_history()
-            stats_data["history"] = history.get_stats()
+        
         
         # Add auto-store status
         from cache.config import settings
@@ -645,7 +630,7 @@ async def stats():
 def main():
     """Start the GUI server."""
     info("========================================", category="gui")
-    info("      Memory Daemon GUI v4.5", category="gui")
+    info(f"      Memoria GUI v{__version__}", category="gui")
     info("========================================", category="gui")
     info(f"   GUI:  http://localhost:5000", category="gui")
     info(f"   API:  http://localhost:5000/docs", category="gui")
@@ -653,7 +638,7 @@ def main():
 
     uvicorn.run(
         "gui:app",
-        host="0.0.0.0",
+        host=os.environ.get("MEMORIA_GUI_HOST", "127.0.0.1"),
         port=5000,
         reload=False,
         log_level="info"

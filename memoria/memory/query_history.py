@@ -103,14 +103,14 @@ class QueryHistory:
                     "history": self.history,
                     "query_counter": dict(self._query_counter),
                 }
-                with open(self.persist_path, "w") as f:
+                with open(self.persist_path, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, default=str)
         except Exception as e:
             debug(f"[QueryHistory] Save error: {e}")
 
     def _load(self):
         try:
-            with open(self.persist_path, "r") as f:
+            with open(self.persist_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             with self._lock:
                 # Handle old format (list only)

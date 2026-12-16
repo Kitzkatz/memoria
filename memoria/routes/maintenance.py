@@ -1,15 +1,16 @@
 from fastapi import APIRouter, HTTPException
 import time
 
-from memory.memory_controller import MemoryController
+from memory.controller_instance import controller as mc
 from core.logger import debug, info, error
+from ingestion.text_policy import reembed_rows
 
 router = APIRouter(
     prefix="/maintenance",
     tags=["Maintenance"]
 )
 
-mc = MemoryController()
+
 
 
 # -----------------------------------------
@@ -29,23 +30,30 @@ def rebuild_index():
 
         debug("[MAINTENANCE] Starting index rebuild...", category="maintenance")
 
-        # Full reset first (prevents ghost vectors)
-        vector.reset()
+        if getattr(embedder, "skip", False):
+            raise HTTPException(
+                status_code=400,
+                detail="Embedding is disabled; refusing to rebuild (would empty the index)",
+            )
 
+        # Embed everything first. The live index is not touched until every
+        # embedding has succeeded, so a failure here leaves search working.
         rows = db.fetch_all()
-        rebuilt = 0
+        (
+            ids, vectors, chunk_vectors, cache_ids, cache_vectors,
+        ) = reembed_rows(embedder, rows)
 
-        for row in rows:
-            text = row.get("normalized_text") or row.get("text", "")
-            if not text:
-                continue
+        # Build the new index off to the side and swap it in atomically
+        # (also drops ghost vectors for rows that no longer exist).
+        if chunk_vectors:
+            rebuilt = vector.replace_all(ids, vectors, chunk_vectors=chunk_vectors)
+        else:
+            rebuilt = vector.replace_all(ids, vectors)
 
-            embedding = embedder.embed(text)
-            if embedding:
-                vector.add(row["id"], embedding)
-                rebuilt += 1
-
-        vector.save()
+        # Keep the embedding cache consistent with the rebuilt index.
+        cache = getattr(system, "embedding_cache", None)
+        if cache is not None and ids:
+            cache.add_many(cache_ids, cache_vectors)
 
         elapsed = time.perf_counter() - start
 
@@ -59,6 +67,9 @@ def rebuild_index():
             "synced": rebuilt == db.count() == vector.count(),
             "seconds": round(elapsed, 3)
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         error(f"[MAINTENANCE] Rebuild error: {e}", category="maintenance")

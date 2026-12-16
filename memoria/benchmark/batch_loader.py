@@ -82,7 +82,7 @@ class BatchLoader:
                             serialized = json.dumps(item)
                             if len(serialized) < 1000:
                                 texts.append(serialized)
-                        except:
+                        except (TypeError, ValueError):
                             pass
 
             elif isinstance(item, list):
@@ -104,6 +104,7 @@ class BatchLoader:
         max_workers: int = 4,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         skip_embedding_build: bool = False,
+        raise_on_error: bool = True,
     ) -> int:
         """
         Insert texts into memory in batches.
@@ -170,10 +171,14 @@ class BatchLoader:
                     else:
                         metadata_to_store = None
 
+                    effective_skip_embedding_build = (
+                        skip_embedding or skip_embedding_build
+                    )
+
                     ids = self.memory.remember_many(
                         texts_to_store,
                         metadatas=metadata_to_store,
-                        skip_embedding_build=skip_embedding_build
+                        skip_embedding_build=effective_skip_embedding_build
                     )
                     stored += len(ids)
 
@@ -184,6 +189,7 @@ class BatchLoader:
 
                 except Exception as e:
                     error(f"[BatchLoader] Error inserting batch: {e}", category="benchmark")
+                    if raise_on_error: raise
 
         finally:
             # Restore auto-store
@@ -196,7 +202,8 @@ class BatchLoader:
         info("[BATCH COMPLETE]", category="benchmark")
         info(f"Stored: {stored}", category="benchmark")
         info(f"Runtime: {elapsed:.2f} seconds", category="benchmark")
-        info(f"Rate: {stored / elapsed:.1f} mem/s", category="benchmark")
+        rate = stored / elapsed if elapsed > 0 else 0
+        info(f"Rate: {rate:.1f} mem/s", category="benchmark")
         info("=" * 60, category="benchmark")
 
         return stored
@@ -264,7 +271,8 @@ class BatchLoader:
         info("[BATCH COMPLETE]", category="benchmark")
         info(f"Stored: {stored}", category="benchmark")
         info(f"Runtime: {elapsed:.2f} seconds", category="benchmark")
-        info(f"Rate: {stored / elapsed:.1f} mem/s", category="benchmark")
+        rate = stored / elapsed if elapsed > 0 else 0
+        info(f"Rate: {rate:.1f} mem/s", category="benchmark")
         info("=" * 60, category="benchmark")
         return stored
 

@@ -35,7 +35,10 @@ def run():
             json={"text": t["text"]}
         )
 
-        assert r.status_code == 200
+        if r.status_code != 200:
+            raise RuntimeError(
+                f"Store regression failed for {t['text']!r}: HTTP {r.status_code}"
+            )
 
         # QUERY
         r = requests.post(

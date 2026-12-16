@@ -30,6 +30,12 @@ def clear_db():
     conn.execute("PRAGMA foreign_keys = OFF")
     
     # Delete all data from each table
+    from retrieval.fts5_index import is_fts5_internal_table
+
+    # FTS5 shadow tables must never be wiped directly (that corrupts the
+    # index). Emptying `memories` empties the index through its delete trigger.
+    tables = [t for t in tables if not is_fts5_internal_table(t[0])]
+
     for (table_name,) in tables:
         conn.execute(f"DELETE FROM {table_name}")
     
