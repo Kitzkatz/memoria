@@ -152,4 +152,3 @@ SSH tunnel.
 
 ## Optional BP128 SIMD build
 Needs a C++17 compiler (tested: GCC 9 to 14, Clang). Enable with `MEMORIA_BP128_SIMD=1`.
-
