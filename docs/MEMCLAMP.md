@@ -82,5 +82,6 @@ python -m hub clamp --json
 - `rss` is a process budget, not system-wide free memory.
 - `meminfo` measures system availability, not a per-process allocation guarantee.
 - `cgroup` should be validated against the deployment's cgroup mount/path layout.
+- `cgroup` usage includes reclaimable page cache, so it errs on the low side after heavy file I/O.
 - Memory checks are snapshots; other processes can allocate memory immediately afterward.
 - A gate reduces risk but cannot guarantee that an operation will never encounter OOM.

@@ -464,15 +464,35 @@ def test_results_match_local_embedding_and_keep_input_order(cluster):
     assert np.array_equal(got, HashEmbedder().embed_many_array(t))
 
 
+class _Rendezvous(HashEmbedder):
+    """Holds its first real chunk until every party has one, so scheduling luck cannot starve a worker.
+
+    The admission probe also goes through the embedder, so only test passages take part.
+    """
+
+    def __init__(self, barrier):
+        super().__init__()
+        self.barrier, self.met = barrier, False
+
+    def embed_many_array(self, texts, batch_size=None):
+        if not self.met and texts and texts[0].startswith("passage "):
+            self.met = True
+            self.barrier.wait()          # BrokenBarrierError after the timeout: a real failure
+        return super().embed_many_array(texts, batch_size)
+
+
 def test_work_is_actually_spread_over_workers(cluster):
-    c = cluster(3, chunk_size=4)
+    barrier = threading.Barrier(3, timeout=20)
+    c = cluster(3, chunk_size=4, worker_embedders=[_Rendezvous(barrier) for _ in range(3)])
     c.embedder.embed_many_array(texts(240))
     done = [w["chunks"] for w in c.coord.status()["workers"]]
     assert len(done) == 3 and all(n > 0 for n in done) and sum(done) == 60
 
 
 def test_local_embedder_participates_when_enabled(cluster):
-    c = cluster(1, use_local=True, chunk_size=2)
+    barrier = threading.Barrier(2, timeout=20)
+    c = cluster(1, use_local=True, chunk_size=2, worker_embedders=[_Rendezvous(barrier)])
+    c.embedder.local = _Rendezvous(barrier)
     got = c.embedder.embed_many_array(texts(120))
     assert np.array_equal(got, HashEmbedder().embed_many_array(texts(120)))
     assert c.embedder.local_chunks > 0 and any(w["chunks"] > 0 for w in c.coord.status()["workers"] if w["id"] != LOCAL)

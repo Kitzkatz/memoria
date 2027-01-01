@@ -1,0 +1,21 @@
+:root{color-scheme:dark;--bg:#100c24;--panel:#1a1438;--line:#35296a;--text:#e9e6f7;--dim:#a9a2cc;--violet:#9d7bff;--mint:#5ef2c6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;justify-content:space-between;padding:.8rem max(1rem,calc(50% - 480px));background:var(--bg);border-bottom:1px solid var(--line)}
+nav{display:flex;flex-wrap:wrap;gap:1.2rem}
+a{color:var(--mint);text-decoration:none}a:hover{text-decoration:underline}
+a:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+nav a{color:var(--dim)}.brand{color:var(--text);font-weight:800}.brand small{color:var(--violet)}
+main{max-width:992px;margin:auto;padding:2rem 1rem}
+h1,h2,h3{line-height:1.2;letter-spacing:-.02em}h1{font-size:2.3rem}h2{margin-top:2.5em;padding-bottom:.3em;border-bottom:1px solid var(--line)}
+.hero{padding:4rem 0 2rem}.hero h1{font-size:clamp(2.6rem,8vw,5rem);margin:0;background:linear-gradient(90deg,var(--violet),var(--mint));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{font-size:1.2rem;color:var(--dim);max-width:40em}
+.btn{display:inline-block;margin-right:.6rem;padding:.6rem 1.3rem;border-radius:8px;background:var(--violet);color:var(--bg);font-weight:700;border:2px solid var(--violet)}
+.ghost{background:none;color:var(--violet)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:1rem}
+.grid>div{background:var(--panel);border-top:3px solid var(--violet);border-radius:10px;padding:0 1.2rem}.grid ul{padding-left:1.1rem}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em;background:var(--panel);padding:.1em .35em;border-radius:4px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1rem;overflow-x:auto}pre code{padding:0;background:none}
+table{display:block;overflow-x:auto;border-collapse:collapse;margin:1.5rem 0}th,td{border:1px solid var(--line);padding:.5rem .8rem;text-align:left;vertical-align:top}th{background:var(--panel)}
+blockquote{margin:0;padding-left:1rem;border-left:3px solid var(--violet);color:var(--dim)}
+footer{text-align:center;color:var(--dim);padding:2rem 1rem;border-top:1px solid var(--line)}

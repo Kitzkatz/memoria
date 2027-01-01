@@ -7,13 +7,15 @@ function, so the whole API is testable without sockets; :func:`serve` wraps it i
 Because this server can launch processes and read files, it is hardened:
 
 * binds to loopback by default and *refuses* a non-loopback bind without a token;
-* every request's ``Host`` header must be a loopback name (or explicitly allowed),
-  which defeats DNS-rebinding;
+* every request's ``Host`` header must be a loopback name, the address the
+  connection arrived on, or explicitly allowed, which defeats DNS-rebinding;
+* an ``Origin``, when sent, must be the Hub's own; request bodies must be JSON;
 * every non-GET request must carry ``X-Hub-Request: 1``, which a cross-site page
   cannot add without a CORS preflight (the server never grants one) -- this is the
   CSRF defence;
-* optional bearer token (``X-Hub-Token`` header or ``?token=``);
-* file browsing / result reading is confined to configured roots;
+* token in the ``X-Hub-Token`` header (never in the URL), required for any use
+  from another computer;
+* file browsing, result reading and job inputs are confined to configured roots;
 * only registry-defined commands can be launched; there is no "run this string".
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ import urllib.request
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
 from dataclasses import dataclass
@@ -35,8 +38,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from massingest import sources as _sources
+from shared import net_security as _net
 
+from . import confine as _confine
 from . import fsbrowse, registry, results as _results, system as _system
+from . import shards as _shards
+from . import tenants as _tenants
 from .configview import ConfigError, ConfigService
 from .jobs import JobError, JobManager
 from .launch import plan_launch
@@ -47,6 +54,8 @@ from .system import proc_rss_mb
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+TOKEN_VARIABLE = "MEMORIA_HUB_TOKEN"
+SECRET_SETTINGS = ("DIST_TOKEN",)
 MAX_BODY = 4 * 1024 * 1024
 
 
@@ -93,6 +102,8 @@ class HubApp:
         kwargs = {"popen": popen} if popen else {}
         self.jobs = JobManager(self.home, max_concurrent=max_concurrent, repo_root=self.repo_root, **kwargs)
         self.presets = PresetStore(self.home)
+        self.tenants = _tenants.TenantStore(self.home, self.repo_root)
+        self.guis = _tenants.GuiProcesses(self.tenants, self.environ)
         self._routes: List[Tuple[str, "re.Pattern", Callable]] = []
         self._register()
 
@@ -105,6 +116,11 @@ class HubApp:
         r("GET", r"/api/health", lambda **_: {"ok": True})
         r("GET", r"/api/meta", self._meta)
         r("GET", r"/api/adapters", lambda **_: {"adapters": registry.listing()})
+        r("GET", r"/api/tenants", self._tenant_list)
+        r("POST", r"/api/tenants", self._tenant_create)
+        r("POST", r"/api/tenants/(?P<name>[a-z0-9_-]+)/start", self._tenant_start)
+        r("POST", r"/api/tenants/(?P<name>[a-z0-9_-]+)/stop", self._tenant_stop)
+        r("POST", r"/api/tenants/(?P<name>[a-z0-9_-]+)/delete", self._tenant_delete)
         r("GET", r"/api/system", lambda **_: _system.system_info(self.repo_root, self.home))
         r("GET", r"/api/config/schema", self._config_schema)
         r("GET", r"/api/config/profiles", self._config_profiles)
@@ -126,6 +142,13 @@ class HubApp:
         r("GET", r"/api/presets", lambda **_: {"presets": self.presets.list()})
         r("POST", r"/api/presets", self._preset_save)
         r("DELETE", r"/api/presets/(?P<name>.+)", self._preset_delete)
+        r("GET", r"/api/shards/settings", lambda **_: {"settings": _shards.settings_view(self.config)})
+        r("POST", r"/api/shards/settings", lambda body, **_: {"path": str(_shards.save_settings(self.config, body.get("values") or {}))})
+        r("POST", r"/api/shards/status", lambda body, **_: _shards.status(self._scoped(body), self._shard_paths(body)))
+        r("POST", r"/api/shards/cleanup", lambda body, **_: _shards.cleanup(self._scoped(body), self._shard_paths(body)))
+        r("POST", r"/api/shards/clamp", lambda body, **_: _shards.clamp(self._scoped(body), self._shard_paths(body)))
+        r("POST", r"/api/shards/consolidate", lambda body, **_: _shards.consolidate(self._scoped(body), self._shard_paths(body), self.home))
+        r("POST", r"/api/shards/log", lambda body, **_: _shards.log_tail(self.home, body.get("name")))
         r("GET", r"/api/clamp", self._clamp)
         r("POST", r"/api/clamp", self._clamp)
         r("POST", r"/api/perf/estimate", self._perf_estimate)
@@ -136,21 +159,34 @@ class HubApp:
         r("GET", r"/api/results/compare", self._results_compare)
 
     # ---- entry point ----------------------------------------------------------
-    def handle(self, method: str, raw_path: str, headers: Dict[str, str], body: bytes = b"") -> Response:
+    def handle(self, method: str, raw_path: str, headers: Dict[str, str], body: bytes = b"",
+               local: Optional[str] = None, peer: Optional[str] = None) -> Response:
+        """``local``/``peer`` are the socket addresses of the connection, when there is one."""
         headers = {k.lower(): v for k, v in headers.items()}
         parsed = urlparse(raw_path)
         path = unquote(parsed.path)
         query = {k: v[-1] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
         try:
-            self._check_host(headers)
+            name = self._check_host(headers, local)
+            self._check_origin(headers)
             if path.startswith("/api/"):
-                self._check_auth(headers, query)
+                remote = (_net.address_is_remote(local) or _net.address_is_remote(peer)
+                          or any(h in headers for h in ("forwarded", "x-forwarded-for", "x-real-ip"))
+                          or not (_net.is_loopback_host(name) or name == _net.normalize_host(local or "")))
+                if remote and not _net.token_is_strong(self.token):
+                    raise ApiError(403, f"remote access needs a token of at least {_net.MIN_REMOTE_TOKEN} characters")
+                self._check_auth(headers)
                 if method not in ("GET", "HEAD") and headers.get("x-hub-request") != "1":
                     raise ApiError(403, "missing X-Hub-Request header")
+                media = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if method not in ("GET", "HEAD") and (media or body) and media != "application/json":
+                    raise ApiError(415, "Content-Type must be application/json")
                 return self._dispatch(method, path, query, body)
             if method not in ("GET", "HEAD"):
                 raise ApiError(405, "method not allowed")
             return self._static(path)
+        except _confine.Refused as exc:
+            return _json({"error": str(exc)}, 403)
         except ApiError as exc:
             return _json({"error": exc.message}, exc.status)
         except (JobError, ConfigError, PresetError, fsbrowse.BrowseError, _results.ResultError, KeyError, ValueError) as exc:
@@ -160,17 +196,28 @@ class HubApp:
         except Exception as exc:  # pragma: no cover - defensive: never leak a traceback to the browser
             return _json({"error": f"internal error: {type(exc).__name__}"}, 500)
 
-    def _check_host(self, headers) -> None:
-        host = headers.get("host", "")
-        name = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
-        if name not in self.allowed_hosts:
+    def _check_host(self, headers, local) -> str:
+        name = _net.host_name(headers.get("host", ""))
+        allowed = {_net.normalize_host(h) for h in self.allowed_hosts} | _net.listed_hosts(self.environ)
+        if local:
+            allowed.add(_net.normalize_host(local))
+        if not name or name not in allowed:
             raise ApiError(403, "forbidden host header")
+        return name
 
-    def _check_auth(self, headers, query) -> None:
+    def _check_origin(self, headers) -> None:
+        origin = headers.get("origin")
+        if origin is None:
+            return
+        host = headers.get("host", "")
+        # The Hub speaks plain HTTP; https covers a TLS proxy in front of it.
+        if not (_net.same_origin(origin, "http", host) or _net.same_origin(origin, "https", host)):
+            raise ApiError(403, "cross-origin request refused")
+
+    def _check_auth(self, headers) -> None:
         if not self.token:
             return
-        supplied = headers.get("x-hub-token") or query.get("token") or ""
-        if not secrets.compare_digest(str(supplied), self.token):
+        if not _net.token_matches(str(headers.get("x-hub-token") or ""), self.token):
             raise ApiError(401, "missing or invalid hub token")
 
     def _dispatch(self, method, path, query, body) -> Response:
@@ -231,7 +278,11 @@ class HubApp:
     def _config_effective(self, body, **_):
         profiles = body.get("profiles")
         eff = self.config.effective(profiles=profiles, overrides=body.get("overrides") or {})
-        return {"settings": [e.as_dict() for e in eff], "profiles": self.config.selected_profiles(profiles),
+        rows = [e.as_dict() for e in eff]
+        for row in rows:
+            if row["name"] in SECRET_SETTINGS and row["value"]:
+                row["value"] = "<set>"              # a secret is never sent back to the page
+        return {"settings": rows, "profiles": self.config.selected_profiles(profiles),
                 "changed": sum(1 for e in eff if e.changed)}
 
     def _config_snippet(self, body, **_):
@@ -267,10 +318,74 @@ class HubApp:
         profiles = body.get("profiles")
         if profiles is not None and not isinstance(profiles, list):
             raise ApiError(400, "profiles must be a list or null")
-        return plan_launch(
-            adapter, body.get("values") or {}, repo_root=self.repo_root, config=self.config,
-            profiles=profiles, overrides=body.get("overrides") or {},
+        values = dict(body.get("values") or {})
+        if adapter == "distributed_worker":
+            values.pop("token", None)        # travels in the environment, never on a command line
+        # Checked before validation, which would otherwise reveal whether an outside path exists.
+        values = _confine.check_values(adapter, values, self.roots, self.repo_root)
+        plan = plan_launch(
+            adapter, values, repo_root=self.repo_root, config=self.config,
+            profiles=profiles,
+            overrides={k: v for k, v in (body.get("overrides") or {}).items() if k not in SECRET_SETTINGS},
             events_path="@EVENTS@" if (events and spec.events_flag) else None, environ=self.environ)
+        tenant = body.get("tenant")
+        if tenant:          # applied last, so no override can point a tenant at another tenant's data
+            plan.env.update(self.tenants.env(tenant, {**self.environ, **plan.env}))
+            plan.cwd = str(self.tenants.path(tenant))
+        return plan
+
+    def _shard_paths(self, body):
+        base = self._scoped(body).repo_root
+        out = dict(body)
+        for key in ("source", "cache_dir"):
+            value = str(body.get(key) or "").strip()
+            if value:
+                out[key] = _confine.check(value, self.roots, base)
+        return out
+
+    # ---- tenants ----------------------------------------------------------
+    def _scoped(self, body):
+        """The config object shard actions run with: the Hub's, or pointed at one tenant."""
+        tenant = body.get("tenant")
+        if not tenant:
+            return self.config
+        return types.SimpleNamespace(repo_root=self.tenants.path(tenant),
+                               environ=self.tenants.process_env(tenant, self.environ))
+
+    def _tenant_jobs(self, name):
+        return [j for j in self.jobs.list()
+                if j.get("status") in ("starting", "running", "cancelling")
+                and (j.get("env") or {}).get("MEMORIA_TENANT") == name]
+
+    def _tenant_list(self, **_):
+        rows = []
+        for tenant in self.tenants.list():
+            tenant["has_token"] = bool(tenant.pop("dist_token", ""))        # secrets are not listed
+            tenant["has_api_key"] = bool(tenant.pop("api_key", ""))
+            tenant["status"] = self.guis.status(tenant)
+            tenant["running_jobs"] = len(self._tenant_jobs(tenant["name"]))
+            rows.append(tenant)
+        return {"tenants": rows}
+
+    def _tenant_create(self, body, **_):
+        made = self.tenants.create(str(body.get("name") or ""), body.get("gui_port") or None,
+                                   body.get("dist_port") or None, str(body.get("dist_token") or ""),
+                                   require_key=bool(body.get("require_key")))
+        return {**self._tenant_list(), "api_key": made.get("api_key") or None}      # shown once, on creation
+
+    def _tenant_start(self, name, **_):
+        self.guis.start(name)
+        return self._tenant_list()
+
+    def _tenant_stop(self, name, **_):
+        self.guis.stop(name)
+        return self._tenant_list()
+
+    def _tenant_delete(self, name, body, **_):
+        if self._tenant_jobs(name):
+            raise ApiError(409, "this tenant has a running job; cancel it or wait for it")
+        self.tenants.delete(name, str(body.get("confirm") or ""))
+        return self._tenant_list()
 
     def _preview(self, body, **_):
         return self._plan(body).as_dict()
@@ -287,7 +402,21 @@ class HubApp:
         if not plan.ok:
             return _json({"error": "launch plan has errors", "plan": plan.as_dict()}, 400)
         spec = registry.get(plan.adapter)
-        job = self.jobs.start(plan, label=str(body.get("label") or ""), parser=spec.parser)
+        tenant, extra = body.get("tenant"), None
+        if tenant:
+            extra = self.tenants.secret_env(tenant)          # kept out of the job record and exports
+            values = body.get("values") or {}
+            if (plan.adapter == "massingest" and values.get("store") == "main" and not values.get("dry_run")
+                    and _tenants.port_in_use(self.tenants.get(tenant)["gui_port"])):
+                raise ApiError(409, "stop this tenant's GUI before ingesting into its main store "
+                                    "(both would write the same index)")
+        secret = (body.get("overrides") or {}).get("DIST_TOKEN")
+        if secret:
+            extra = {**(extra or {}), "MEMORY_DIST_TOKEN": str(secret)}
+        token = (body.get("values") or {}).get("token")
+        if plan.adapter == "distributed_worker" and token:
+            extra = {**(extra or {}), "MEMORY_DIST_TOKEN": str(token)}
+        job = self.jobs.start(plan, label=str(body.get("label") or ""), parser=spec.parser, extra_env=extra)
         return {"job": job.meta()}
 
     def _job_get(self, job_id, **_):
@@ -306,9 +435,12 @@ class HubApp:
         return {"deleted": job_id}
 
     def _preset_save(self, body, **_):
+        values = dict(body.get("values") or {})
+        values.pop("token", None)            # presets are plain files
+        overrides = {k: v for k, v in (body.get("overrides") or {}).items() if k not in SECRET_SETTINGS}
         saved = self.presets.save(
-            str(body.get("name", "")), str(body.get("adapter", "")), body.get("values") or {},
-            profiles=body.get("profiles"), overrides=body.get("overrides") or {}, notes=str(body.get("notes", "")))
+            str(body.get("name", "")), str(body.get("adapter", "")), values,
+            profiles=body.get("profiles"), overrides=overrides, notes=str(body.get("notes", "")))
         return {"preset": saved}
 
     def _preset_delete(self, name, **_):
@@ -403,7 +535,8 @@ def make_handler(app: HubApp):
         def _serve(self):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(min(length, MAX_BODY + 1)) if length else b""
-            resp = app.handle(self.command, self.path, dict(self.headers.items()), body)
+            resp = app.handle(self.command, self.path, dict(self.headers.items()), body,
+                              local=self.connection.getsockname()[0], peer=self.client_address[0])
             self.send_response(resp.status)
             self.send_header("Content-Type", resp.content_type)
             self.send_header("Content-Length", str(len(resp.body)))
@@ -422,12 +555,16 @@ def make_handler(app: HubApp):
     return Handler
 
 
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def serve(app: HubApp, host: str = "127.0.0.1", port: int = 5100) -> ThreadingHTTPServer:
-    if host not in LOOPBACK_HOSTS and not app.token:
-        raise SystemExit("Refusing to bind a non-loopback address without a token (--token / MEMORIA_HUB_TOKEN).")
-    if host not in LOOPBACK_HOSTS:
+    host = _net.require_safe_bind(host, app.token, f"--token / {TOKEN_VARIABLE}")
+    if host and not _net.is_loopback_host(host):
         app.allowed_hosts.add(host)
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    server = _IPv6Server if ":" in host else ThreadingHTTPServer
+    httpd = server((host, port), make_handler(app))
     httpd.daemon_threads = True
     return httpd
 

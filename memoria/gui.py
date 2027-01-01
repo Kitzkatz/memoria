@@ -4,8 +4,11 @@ Memoria GUI — web-based interface with FastAPI.
 Runs on port 5000 by default.
 """
 
+import argparse
+import json
 import os
 import hmac
+import sys
 from pathlib import Path
 from datetime import date
 
@@ -14,6 +17,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
 from shared.memory_interface import MemoryInterface
+from shared import index_switch
+from shared.ingest_paths import authorised_path, is_missing_inside_roots
+from shared.net_security import require_safe_bind
 from core.logger import info, debug, error
 from _version import __version__
 
@@ -42,6 +48,10 @@ app = FastAPI(
     description="Web interface for Memoria"
 )
 
+from shared import http_guard  # noqa: E402
+
+http_guard.install(app)
+
 # --------------------------------------------------
 # Access control helpers
 # --------------------------------------------------
@@ -64,31 +74,11 @@ def require_api_key(request: Request):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-def _ingest_roots():
-    """Directories ingestion may read from (MEMORIA_INGEST_ROOTS, default: cwd)."""
-    raw = os.environ.get("MEMORIA_INGEST_ROOTS")
-    if raw:
-        roots = [r for r in raw.split(os.pathsep) if r.strip()]
-    else:
-        roots = [os.getcwd()]
-    return [os.path.realpath(r) for r in roots]
-
-
-def _path_allowed(path: str) -> bool:
-    """True if the resolved path (symlinks followed) is inside an allowed root."""
-    try:
-        real = os.path.realpath(path)
-        for root in _ingest_roots():
-            if os.path.commonpath([real, root]) == root:
-                return True
-    except (ValueError, OSError):
-        pass
-    return False
-
-
 def _forbidden_path_response():
+    # Identical for every path outside the roots, existing or not, so nothing about the disk leaks.
     return JSONResponse(
-        {"error": "Path is outside the allowed ingest roots (set MEMORIA_INGEST_ROOTS)"},
+        {"error": "Path is not available for ingestion. It must exist inside a directory "
+                  "listed in MEMORIA_INGEST_ROOTS."},
         status_code=403,
     )
 
@@ -121,6 +111,7 @@ async def gui(request: Request):
         auth_config = (
             "<script>window.MEMORIA_AUTH_REQUIRED = "
             + ("true" if bool(os.environ.get("MEMORIA_API_KEY")) else "false")
+            + "; window.MEMORIA_TENANT = " + json.dumps(os.environ.get("MEMORIA_TENANT", "")).replace("<", "\\u003c")
             + ";</script>"
         )
         html = html.replace("<!-- MEMORIA_AUTH_CONFIG -->", auth_config)
@@ -212,6 +203,8 @@ async def chat(request: Request):
 
         debug(f"[GUI] Chat: {prompt[:50]}...", category="gui")
         response = memory.chat(prompt, auto_store=auto_store)
+        if not response:
+            return JSONResponse({"error": "No response from the LLM. Check that the server in LLM_URL is running."})
         return {"response": response}
 
     except Exception as e:
@@ -230,15 +223,15 @@ async def ingest_code(request: Request):
         if not directory:
             return JSONResponse({"error": "No directory provided"}, status_code=400)
 
-        if not _path_allowed(directory):
+        resolved = authorised_path(directory, "dir")
+        if resolved is None:
+            if is_missing_inside_roots(directory):
+                return JSONResponse({"error": "Directory does not exist"}, status_code=400)
             return _forbidden_path_response()
-
-        if not os.path.exists(directory):
-            return JSONResponse({"error": "Directory does not exist"}, status_code=400)
 
         debug(f"[GUI] Ingest code: {directory}", category="gui")
 
-        result = memory.ingest_code(directory, max_files=max_files)
+        result = memory.ingest_code(resolved, max_files=max_files)
         return {
             "message": f"Ingested code from {directory}",
             "files_processed": result.get("files_processed", 0),
@@ -261,15 +254,15 @@ async def ingest_pdf(request: Request):
         if not filepath:
             return JSONResponse({"error": "No filepath provided"}, status_code=400)
 
-        if not _path_allowed(filepath):
+        resolved = authorised_path(filepath, "file")
+        if resolved is None:
+            if is_missing_inside_roots(filepath):
+                return JSONResponse({"error": "File does not exist"}, status_code=400)
             return _forbidden_path_response()
-
-        if not os.path.exists(filepath):
-            return JSONResponse({"error": "File does not exist"}, status_code=400)
 
         debug(f"[GUI] Ingest PDF: {filepath}", category="gui")
 
-        count = memory.ingest_pdf(filepath, max_pages=max_pages)
+        count = memory.ingest_pdf(resolved, max_pages=max_pages)
         return {"message": f"Ingested PDF from {filepath} ({count} pages)"}
 
     except Exception as e:
@@ -466,6 +459,47 @@ async def get_history(
 # Auto-Store Endpoints (NEW)
 # --------------------------------------------------
 
+def _integrity_state() -> dict:
+    from cache.config import settings
+    store = memory.controller.system.vector_store
+    return {
+        "skip": bool(settings.SKIP_INDEX_INTEGRITY_CHECK),
+        "set_aside": [p.name for p in index_switch.set_aside(store.index_path)],
+        "vectors": store.count(),
+    }
+
+
+@app.get("/settings/integrity-check", dependencies=[Depends(require_api_key)])
+async def get_integrity_check():
+    return _integrity_state()
+
+
+@app.post("/settings/integrity-check", dependencies=[Depends(require_api_key)])
+async def set_integrity_check(request: Request):
+    """Switch load-time index checks for this GUI session, optionally restoring a set-aside index."""
+    global memory
+    from cache.config import settings
+
+    body = await request.json()
+    skip, restore = body.get("skip") is True, body.get("restore") is True
+    if restore and not skip:
+        return JSONResponse({"error": "Turn on skipping before restoring, or it is set aside again."}, 400)
+    previous = settings.SKIP_INDEX_INTEGRITY_CHECK
+    settings.SKIP_INDEX_INTEGRITY_CHECK = skip
+    undo = None
+    try:
+        if restore:
+            undo = index_switch.restore(memory.controller.system.vector_store.index_path)
+        memory = MemoryInterface()                       # reload every index under the new setting
+    except Exception as exc:
+        settings.SKIP_INDEX_INTEGRITY_CHECK = previous
+        if undo:
+            undo()
+        error(f"[GUI] index reload failed: {exc}", category="gui")
+        return JSONResponse({"error": str(exc)}, 400)
+    return _integrity_state()
+
+
 @app.get("/settings/auto-store", dependencies=[Depends(require_api_key)])
 async def get_auto_store_settings():
     """Get current auto-store settings."""
@@ -627,23 +661,31 @@ async def stats():
 # Main Entry Point
 # --------------------------------------------------
 
-def main():
+def main(argv=None):
     """Start the GUI server."""
+    parser = argparse.ArgumentParser(description="Memoria GUI")
+    parser.add_argument("--host", default=os.environ.get("MEMORIA_GUI_HOST", "127.0.0.1"),
+                        help="Host to bind (default: loopback). Other addresses require MEMORIA_API_KEY")
+    parser.add_argument("--port", type=int, default=5000, help="Port to listen on")
+    args = parser.parse_args(argv or [])
+    host = require_safe_bind(args.host, os.environ.get("MEMORIA_API_KEY"), "MEMORIA_API_KEY")
+    shown = f"[{host}]" if ":" in host else ("localhost" if host == "127.0.0.1" else host or "localhost")
+
     info("========================================", category="gui")
     info(f"      Memoria GUI v{__version__}", category="gui")
     info("========================================", category="gui")
-    info(f"   GUI:  http://localhost:5000", category="gui")
-    info(f"   API:  http://localhost:5000/docs", category="gui")
+    info(f"   GUI:  http://{shown}:{args.port}", category="gui")
+    info(f"   API:  http://{shown}:{args.port}/docs", category="gui")
     info("========================================", category="gui")
 
     uvicorn.run(
         "gui:app",
-        host=os.environ.get("MEMORIA_GUI_HOST", "127.0.0.1"),
-        port=5000,
+        host=host,
+        port=args.port,
         reload=False,
         log_level="info"
     )
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

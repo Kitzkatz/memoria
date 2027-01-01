@@ -15,6 +15,17 @@ python -m hub config diff PROFILE_NAME
 
 Per-run Hub settings use `--override KEY=VALUE`; adapter fields use `--set FIELD=VALUE`.
 
+## Loading older indexes
+
+`SKIP_INDEX_INTEGRITY_CHECK = true` (or `MEMORY_SKIP_INDEX_INTEGRITY_CHECK=true`) loads indexes without the
+embedding-model and checksum checks. It is off by default. Use it only for indexes built with the current model: a
+different model of the same dimension loads and returns wrong results. Dimension and vector counts are still checked,
+and consolidation and cleanup always verify. An index that an earlier run renamed to `*.corrupt-<time>` must be renamed
+back first.
+
+In the GUI, tick **Skip index integrity check** (it lasts for that session) and use **Restore set-aside index** to
+bring back a renamed main index. In the Hub, tick the box on the Run form to apply it to that job.
+
 ## Distributed embedding (`DIST_*`)
 
 | Setting | Default | Meaning |
@@ -31,6 +42,19 @@ Per-run Hub settings use `--override KEY=VALUE`; adapter fields use `--set FIELD
 | `DIST_MIN_WORKERS` | `0` | Minimum remote workers required before work proceeds |
 
 See [Distributed embedding](DISTRIBUTED.md) for behavior and security details.
+
+## Server access variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MEMORIA_API_KEY` | unset | Token for the API, GUI and MCP HTTP; required (16+ characters) for any remote use |
+| `MEMORIA_ALLOWED_HOSTS` | unset | Extra `Host` names or addresses clients may use, comma separated |
+| `MEMORIA_INGEST_ROOTS` | unset (nothing) | Absolute directories the GUI may ingest from, separated by the OS path separator |
+| `MEMORIA_GUI_HOST` | `127.0.0.1` | GUI bind address; `--host` overrides it |
+| `MEMORIA_HUB_TOKEN` | unset | Hub token |
+| `MEMORIA_HUB_ROOTS` | Memoria folder | Folders the Hub may read |
+
+Details: [Security](https://github.com/Kitzkatz/memoria/blob/main/memoria/Security.md).
 
 ## MemClamp (`MEMCLAMP_*`)
 

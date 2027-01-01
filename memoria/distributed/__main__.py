@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
@@ -24,11 +25,15 @@ def _build_embedder(kind: str):
     return Embedder()
 
 
+def _token(args):
+    return args.token or os.environ.get("MEMORY_DIST_TOKEN") or None
+
+
 def cmd_worker(args) -> int:
     from .worker import RemoteWorker, WorkerRejected
 
     embedder = _build_embedder(args.embedder)
-    worker = RemoteWorker(args.coordinator, embedder, token=args.token, name=args.name,
+    worker = RemoteWorker(args.coordinator, embedder, token=_token(args), name=args.name,
                           default_batch_size=args.batch_size, poll_wait=args.poll_wait, log=lambda m: print(m, flush=True))
     signal.signal(signal.SIGINT, lambda *_: worker.stop())
     signal.signal(signal.SIGTERM, lambda *_: worker.stop())
@@ -43,8 +48,8 @@ def cmd_worker(args) -> int:
 
 def cmd_status(args) -> int:
     req = urllib.request.Request(args.url.rstrip("/") + "/v1/status")
-    if args.token:
-        req.add_header("Authorization", f"Bearer {args.token}")
+    if _token(args):
+        req.add_header("Authorization", f"Bearer {_token(args)}")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode())
@@ -96,7 +101,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("worker", help="embed chunks for a coordinator")
     w.add_argument("--coordinator", required=True, help="e.g. http://10.0.0.5:5200")
-    w.add_argument("--token", default=None)
+    w.add_argument("--token", default=None, help="default: the MEMORY_DIST_TOKEN environment variable")
     w.add_argument("--name", default=None)
     w.add_argument("--embedder", choices=("settings", "hash"), default="settings",
                    help="settings = this machine's real embedder; hash = deterministic test embedder")

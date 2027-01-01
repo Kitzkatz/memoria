@@ -48,17 +48,47 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from cache.config import settings
-from core.logger import debug
+from core.logger import debug, info
 
 from .workers import Worker, _get_shard_config, _memory_id
 
 
+_WARNED: set = set()
+
+
+def _warn_once(key, message: str) -> None:
+    """Log a configuration problem once per distinct (setting, value); fusion runs for every query."""
+    if key not in _WARNED:
+        _WARNED.add(key)
+        info(f"[hydra] {message}", category="hydra")
+
+
 def _float_setting(name: str, default: float) -> float:
+    """A fusion weight: any non-negative number (only the *ratios* between weights affect the ranking; [0, 1] is the
+    documented convention, not a limit).
+
+    NaN, negative or non-numeric values fall back to ``default`` *with a warning*. (Silent fallbacks made invalid weights in
+    a sweep look like "the weight has no effect".) Values above 1 are honoured exactly as before.
+    """
+    raw = getattr(settings, name, default)
     try:
-        value = float(getattr(settings, name, default))
+        value = float(raw)
     except (TypeError, ValueError):
+        _warn_once((name, repr(raw)), f"{name}={raw!r} is not a number; using the default {default}")
         return default
-    return value if value == value and value >= 0 else default
+    if not value == value or value < 0:
+        _warn_once((name, repr(raw)), f"{name}={raw!r} must be a non-negative number; using the default {default}")
+        return default
+    return value
+
+
+def _choice_setting(name: str, default: str, allowed: Sequence[str]) -> str:
+    raw = getattr(settings, name, default)
+    value = str(raw).strip().lower()
+    if value in allowed:
+        return value
+    _warn_once((name, repr(raw)), f"{name}={raw!r} is not one of {list(allowed)}; using {default!r}")
+    return default
 
 
 def _int_setting(name: str, default: int) -> int:
@@ -265,6 +295,122 @@ class SecondPassWorker(Worker):
 
 
 # ----------------------------------------------------------------------
+# Pure fusion arithmetic
+# ----------------------------------------------------------------------
+
+NORMALIZATIONS = ("max", "minmax")
+DENSE_SCORES = ("inverse_distance", "cosine")
+
+
+def _minmax(values: Dict[int, float]):
+    """True min-max over ``values``; ``None`` when there is no usable spread (fewer than 2 values or all equal)."""
+    if len(values) < 2:
+        return None
+    low, high = min(values.values()), max(values.values())
+    if not high > low:
+        return None
+    span = high - low
+    return {mid: (v - low) / span for mid, v in values.items()}
+
+
+def fuse_heads(
+    dense: Sequence[Tuple[Any, float]],
+    sparse: Sequence[Tuple[Any, float]],
+    graph: Sequence[Tuple[Any, float]],
+    w_dense: float,
+    w_sparse: float,
+    w_graph: float,
+    normalization: str = "max",
+    dense_score: str = "inverse_distance",
+) -> Dict[str, Any]:
+    """Score-level early fusion of the three heads (pure; no I/O, no settings).
+
+    ``dense``  (id, L2 distance) best first -- FAISS output;  ``sparse`` (id, BM25) best first;
+    ``graph``  (id, evidence score) best first.  Returns the fused score of every candidate, its per-head
+    components, the ranking, and the per-head bookkeeping the diagnostics report.
+
+    ``normalization``
+        ``"max"`` (default, the shipped behaviour): dense and sparse are zero-anchored and divided by the best score
+        of that head, so a candidate a head never returned contributes 0 and the weakest returned hit is not stretched
+        to 0; the graph head uses true min-max and is applied only when it has a spread.
+        ``"minmax"``: every head uses true min-max over its own candidate list (weakest hit -> 0, best -> 1).
+    ``dense_score``
+        ``"inverse_distance"`` (default): ``1 / (1 + distance)``.
+        ``"cosine"``: ``1 - distance / 2``, the cosine similarity for unit-length vectors (squared-L2 distance).
+    """
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {NORMALIZATIONS}")
+    if dense_score not in DENSE_SCORES:
+        raise ValueError(f"dense_score must be one of {DENSE_SCORES}")
+
+    dense_s: Dict[int, float] = {}
+    dense_distance: Dict[int, float] = {}
+    dense_rank: Dict[int, int] = {}
+    for mid, dist in dense:
+        mid = _memory_id(mid)
+        if mid is not None and mid not in dense_s:
+            dense_distance[mid] = float(dist)
+            dense_s[mid] = (1.0 / (1.0 + float(dist)) if dense_score == "inverse_distance"
+                            else max(0.0, 1.0 - float(dist) / 2.0))
+            dense_rank[mid] = len(dense_rank) + 1
+
+    sparse_s: Dict[int, float] = {}
+    sparse_rank: Dict[int, int] = {}
+    for mid, score in sparse:
+        mid = _memory_id(mid)
+        if mid is not None and mid not in sparse_s:
+            sparse_s[mid] = max(0.0, float(score))
+            sparse_rank[mid] = len(sparse_rank) + 1
+
+    graph_raw: Dict[int, float] = {}
+    graph_rank: Dict[int, int] = {}
+    for item in graph:
+        mid = _memory_id(item[0])
+        if mid is not None and mid not in graph_raw:
+            graph_raw[mid] = float(item[1])
+            graph_rank[mid] = len(graph_rank) + 1
+
+    graph_active, graph_reason, graph_norm = False, "no graph scores", {}
+    if len(graph_raw) >= 2:
+        normed = _minmax(graph_raw)
+        if normed is not None:
+            graph_active, graph_reason, graph_norm = True, "min-max", normed
+        else:
+            graph_reason = "no spread (all graph scores equal)"
+    elif len(graph_raw) == 1:
+        graph_reason = "single graph candidate"
+
+    if normalization == "minmax":
+        dense_n = _minmax(dense_s) or {}
+        sparse_n = _minmax(sparse_s) or {}
+        # a head with no spread (one hit, or all equal) cannot rank, so it contributes nothing, like the graph head
+    else:
+        dense_max = max(dense_s.values(), default=0.0)
+        sparse_max = max(sparse_s.values(), default=0.0)
+        dense_n = {m: v / dense_max for m, v in dense_s.items()} if dense_max > 0 else {}
+        sparse_n = {m: v / sparse_max for m, v in sparse_s.items()} if sparse_max > 0 else {}
+
+    components: Dict[int, Tuple[float, float, float]] = {}
+    fused: Dict[int, float] = {}
+    for mid in set(dense_s) | set(sparse_s) | set(graph_raw):
+        d = dense_n.get(mid, 0.0)
+        s = sparse_n.get(mid, 0.0)
+        g = graph_norm.get(mid, 0.0) if graph_active else 0.0
+        c_d, c_s, c_g = w_dense * d, w_sparse * s, w_graph * g
+        components[mid] = (c_d, c_s, c_g)
+        fused[mid] = c_d + c_s + c_g
+
+    ranked = sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+    return {
+        "fused": fused, "components": components, "ranked": ranked,
+        "dense": dense_s, "dense_distance": dense_distance, "dense_rank": dense_rank,
+        "sparse": sparse_s, "sparse_rank": sparse_rank,
+        "graph_raw": graph_raw, "graph_rank": graph_rank,
+        "graph_active": graph_active, "graph_reason": graph_reason,
+    }
+
+
+# ----------------------------------------------------------------------
 # Hydra
 # ----------------------------------------------------------------------
 
@@ -413,74 +559,28 @@ class HydraFusionWorker(Worker):
         # -- gather per-source scores -----------------------------------
         t_fuse = time.perf_counter()
 
-        dense: Dict[int, float] = {}
-        dense_distance: Dict[int, float] = {}
-        dense_rank: Dict[int, int] = {}
-        for mid, dist in results.get("faiss", {}).get("candidates", []):
-            mid = _memory_id(mid)
-            if mid is not None and mid not in dense:
-                dense_distance[mid] = float(dist)
-                dense[mid] = 1.0 / (1.0 + float(dist))
-                dense_rank[mid] = len(dense_rank) + 1
-
-        sparse: Dict[int, float] = {}
-        sparse_rank: Dict[int, int] = {}
-        for mid, score in results.get("bm25", {}).get("candidates", []):
-            mid = _memory_id(mid)
-            if mid is not None and mid not in sparse:
-                sparse[mid] = max(0.0, float(score))
-                sparse_rank[mid] = len(sparse_rank) + 1
-
-        graph_raw: Dict[int, float] = {}
-        graph_rank: Dict[int, int] = {}
-        for item in results.get("graph", {}).get("candidates", []):
-            mid = _memory_id(item[0])
-            if mid is not None and mid not in graph_raw:
-                graph_raw[mid] = float(item[1])
-                graph_rank[mid] = len(graph_rank) + 1
-
-        # -- normalisation ----------------------------------------------
-        dense_max = max(dense.values(), default=0.0)
-        sparse_max = max(sparse.values(), default=0.0)
-
-        graph_active = False
-        graph_reason = "no graph scores"
-        graph_norm: Dict[int, float] = {}
-
-        if len(graph_raw) >= 2:
-            g_min = min(graph_raw.values())
-            g_max = max(graph_raw.values())
-            if g_max > g_min:
-                graph_active = True
-                graph_reason = "min-max"
-                span = g_max - g_min
-                graph_norm = {
-                    mid: (value - g_min) / span
-                    for mid, value in graph_raw.items()
-                }
-            else:
-                graph_reason = "no spread (all graph scores equal)"
-        elif len(graph_raw) == 1:
-            graph_reason = "single graph candidate"
-
         w_dense = _float_setting("HYDRA_DENSE_WEIGHT", 0.5)
         w_sparse = _float_setting("HYDRA_SPARSE_WEIGHT", 0.5)
         w_graph = _float_setting("HYDRA_GRAPH_WEIGHT", 0.25)
 
-        # -- early fusion -----------------------------------------------
-        components: Dict[int, Tuple[float, float, float]] = {}
-        fused: Dict[int, float] = {}
+        if not (w_dense or w_sparse or w_graph):
+            _warn_once("all-zero", "HYDRA_DENSE_WEIGHT, HYDRA_SPARSE_WEIGHT and HYDRA_GRAPH_WEIGHT are all 0: "
+                                   "every candidate scores 0 and the ranking falls back to memory id order")
+        fusion = fuse_heads(
+            results.get("faiss", {}).get("candidates", []),
+            results.get("bm25", {}).get("candidates", []),
+            results.get("graph", {}).get("candidates", []),
+            w_dense, w_sparse, w_graph,
+            normalization=_choice_setting("HYDRA_NORMALIZATION", "max", NORMALIZATIONS),
+            dense_score=_choice_setting("HYDRA_DENSE_SCORE", "inverse_distance", DENSE_SCORES),
+        )
+        dense, sparse, graph_raw = fusion["dense"], fusion["sparse"], fusion["graph_raw"]
+        dense_distance, dense_rank = fusion["dense_distance"], fusion["dense_rank"]
+        sparse_rank, graph_rank = fusion["sparse_rank"], fusion["graph_rank"]
+        graph_active, graph_reason = fusion["graph_active"], fusion["graph_reason"]
+        components, fused = fusion["components"], fusion["fused"]
 
-        for mid in set(dense) | set(sparse) | set(graph_raw):
-            d = dense[mid] / dense_max if dense_max > 0 and mid in dense else 0.0
-            s = sparse[mid] / sparse_max if sparse_max > 0 and mid in sparse else 0.0
-            g = graph_norm.get(mid, 0.0) if graph_active else 0.0
-
-            c_d, c_s, c_g = w_dense * d, w_sparse * s, w_graph * g
-            components[mid] = (c_d, c_s, c_g)
-            fused[mid] = c_d + c_s + c_g
-
-        ranked = sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+        ranked = fusion["ranked"]
         fuse_ms = _ms(t_fuse)
 
         # -- pass two ---------------------------------------------------

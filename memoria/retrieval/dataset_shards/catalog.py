@@ -264,6 +264,26 @@ class DatasetShardCatalog:
     # Allocation
     # ---------------------------------------------------------
 
+    @staticmethod
+    def _clear_unpublished_shard(shard_path: Path) -> None:
+        """Remove what a crash between ``mkdir`` and the manifest write leaves behind.
+
+        Only an empty folder, or one holding nothing but temporary manifest files, is removed.
+        Anything else may be data and is left for the operator.
+        """
+        leftovers = list(shard_path.iterdir()) if shard_path.is_dir() else None
+        if leftovers is None or not all(
+            item.is_file() and item.name.startswith(".manifest.json.") and item.name.endswith(".tmp")
+            for item in leftovers
+        ):
+            raise FileExistsError(
+                f"Shard directory already exists without a usable manifest and is not empty: {shard_path}. "
+                "Move it aside after checking its contents."
+            )
+        for item in leftovers:
+            item.unlink()
+        shard_path.rmdir()
+
     def allocate_shard(self) -> Dict:
         with self._lock:
             self._require_initialized()
@@ -278,9 +298,7 @@ class DatasetShardCatalog:
             shard_path = self._shard_path(shard_id)
 
             if shard_path.exists():
-                raise FileExistsError(
-                    f"Shard directory already exists: {shard_path}"
-                )
+                self._clear_unpublished_shard(shard_path)
 
             now = _utc_now()
 

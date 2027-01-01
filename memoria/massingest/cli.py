@@ -2,7 +2,7 @@
 
     python -m massingest inspect --source data/corpus.jsonl.gz
     python -m massingest ingest  --source data/corpus.jsonl.gz --dataset mycorpus
-    python -m massingest ingest  --source /data/shards/ --dataset big --expected-records 138000000
+    python -m massingest ingest  --source /data/shards/ --dataset big --expected-records 100000000
     python -m massingest status  --source data/corpus.jsonl.gz        # where is it? partial or complete?
     python -m massingest verify  --source data/corpus.jsonl.gz --deep  # read-only integrity check
 
@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import lzma
+import os
 import sys
 import threading
 from pathlib import Path
@@ -23,6 +25,7 @@ from typing import Optional, Sequence
 from . import autoconfig as _auto
 from . import dedupe as _dedupe
 from . import profiles as _profiles
+from . import selection as _selection
 from . import sources as _sources
 from . import session as _session
 from .events import JsonlEventSink, fanout
@@ -77,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--consolidate", action="store_true",
                      help="After a verified-complete ingestion, merge shards into one IVF-PQ index (needs a known total)")
     ing.add_argument("--limit-docs", type=int, default=None)
+    ing.add_argument("--limit-shards", type=int, default=None, metavar="N",
+                     help="Consume at most N source shard files in this run (directory sources only)")
     ing.add_argument("--progress-interval", type=int, default=10)
     ing.add_argument("--total-hint", type=int, default=None, help="Total records, for % and ETA")
     ing.add_argument("--fts5", action="store_true", help="Keep the FTS5 index caught up during ingestion")
@@ -97,6 +102,28 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "verify":
             sp.add_argument("--deep", action="store_true",
                             help="Also load every shard index and re-check checksums, vector counts and memory rows")
+    for name, text in (("shard-status", "Show consolidation and cleanup status for a dataset"),
+                       ("shard-consolidate", "Consolidate a completed dataset's shards"),
+                       ("shard-cleanup", "Preview, then (with --confirm) delete redundant shard files"),
+                       ("shard-clamp", "Show or change a dataset's consolidation memory clamp")):
+        sp = sub.add_parser(name, help=text)
+        add_source_args(sp)
+        add_store_args(sp)
+        if name == "shard-consolidate":
+            sp.add_argument("--config-profile", action="append", default=None, metavar="NAME",
+                            help="Settings profile (default: the profiles the dataset was ingested with)")
+            sp.add_argument("--no-default-profile", action="store_true")
+        if name == "shard-status":
+            sp.add_argument("--json", action="store_true", help="Machine-readable output")
+        if name == "shard-clamp":
+            sp.add_argument("--set", type=int, default=None, metavar="MIB", help="Persist a clamp; works while running")
+            sp.add_argument("--clear", action="store_true", help="Go back to SHARD_MEMORY_CLAMP_MIB")
+        if name == "shard-cleanup":
+            sp.add_argument("--include-sources", action="store_true",
+                            help="Also remove Flat originals covered by the verified published index")
+            sp.add_argument("--confirm", default=None, metavar="TOKEN", help="Token printed by the preview")
+            sp.add_argument("--yes", action="store_true",
+                            help="Delete without a token (only when SHARD_CLEANUP_CONFIRMATION = false)")
     return parser
 
 
@@ -187,9 +214,21 @@ def _fail(message: str, code: int = 1) -> int:
     return code
 
 
+def _consolidation_choice(args, settings):
+    """``(consolidate, refusal)`` from the ``--consolidate`` flag and the two settings."""
+    automatic = bool(getattr(settings, "SHARD_AUTO_CONSOLIDATION", False))
+    if args.consolidate:
+        if not (automatic or getattr(settings, "SHARD_MANUAL_CONSOLIDATION", True)):
+            return False, "Consolidation is disabled (SHARD_MANUAL_CONSOLIDATION = false)."
+        return True, None
+    return automatic and args.on_duplicate != "skip" and not args.no_shards, None
+
+
 def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS, ONNX, MemoryInterface)
     from . import fingerprint as _fp
 
+    if not Path(args.source).exists():
+        return _fail(f"Source not found: {args.source}", 2)
     if args.consolidate and args.on_duplicate == "skip":
         return _fail("--consolidate cannot be combined with --on-duplicate skip (the codebook sample must match the stored records).", 2)
     dataset = args.dataset or default_dataset_name(args.source)
@@ -198,6 +237,19 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
         spec = spec_from_args(args)
         fingerprint = _fp.source_fingerprint(spec.path, memo=_fp.FingerprintMemo())
         layout = _session.resolve_layout(dataset, spec.path, mode=args.store, settings_db_path="memory.db", cache_dir=args.cache_dir)
+        if args.limit_shards is not None:
+            settings_db = None
+            if args.store == "main":
+                from cache.config import settings
+                settings_db = settings.DB_PATH
+            layout = _session.resolve_layout(dataset, spec.path, mode=args.store,
+                                             settings_db_path=settings_db or "memory.db", cache_dir=args.cache_dir)
+            try:
+                chosen = _selection.select(spec, limit=args.limit_shards, committed=_committed_on_disk(layout),
+                                           cache_dir=layout.cache_dir, fingerprint=fingerprint, persist=False)
+            except (OSError, ValueError) as exc:
+                return _fail(str(exc), 2)
+            print(f"[massingest] {_selection.describe(chosen)}")
         print(f"[massingest] dry run OK: dataset={dataset} store={layout.mode} fingerprint={fingerprint[:16]}... cache={layout.cache_dir}")
         return 0
 
@@ -205,6 +257,26 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
     from retrieval.dataset_shards import attach as _attach
     from retrieval.dataset_shards.backend import DatasetShardBackend, shard_dataset_id, shard_root
     from .backends import codebook_sources, construct_memory, run_ingest, write_report
+
+    if args.limit_shards is not None:
+        if args.limit_shards < 1:
+            return _fail("--limit-shards must be at least 1", 2)
+        if not Path(args.source).is_dir():
+            return _fail("--limit-shards needs --source to be a directory of shard files", 2)
+        if args.on_duplicate == "skip":
+            return _fail("--limit-shards cannot be combined with --on-duplicate skip "
+                         "(skipped records make shard boundaries unknown).", 2)
+        if args.consolidate:
+            return _fail("--limit-shards cannot be combined with --consolidate (the codebook sample reads every "
+                         "source shard). Run shard-consolidate after the dataset is complete.", 2)
+
+    consolidate, refusal = _consolidation_choice(args, settings)
+    if refusal:
+        return _fail(refusal, 2)
+    if args.limit_shards is not None and consolidate:
+        consolidate = False
+        print("[massingest] Automatic consolidation is skipped for a shard-limited run.")
+    args.consolidate = consolidate
 
     layout = _session.resolve_layout(dataset, args.source, mode=args.store, settings_db_path=settings.DB_PATH, cache_dir=args.cache_dir)
     layout.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -235,9 +307,17 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
 
     fingerprint = _fp.source_fingerprint(spec.path, memo=memo)
     root = shard_root(layout.store_dir)
+    started = _session.existing_shard_sizes(root, dataset, Path(spec.path).resolve(), fingerprint)
+    if started and shard_size not in started[:1]:
+        if (args.shard_size or args.no_shards) and shard_size not in started:
+            return _fail(f"this dataset was started with shard size {started[0]:,}; resume with "
+                         f"--shard-size {started[0]} (or leave the option out)", 2)
+        if not (args.shard_size or args.no_shards):
+            print(f"[massingest] Resuming with the shard size the data was written with: {started[0]:,}", flush=True)
+            shard_size = settings.DATASET_SHARD_SIZE = started[0]
     expected_total = args.expected_records
     if args.consolidate and expected_total is None:
-        print("[massingest] --consolidate needs the exact record count; counting the source...", flush=True)
+        print("[massingest] consolidation needs the exact record count; counting the source...", flush=True)
         expected_total = _sources.count_records(spec)
     backend = DatasetShardBackend(
         root=root,
@@ -248,9 +328,16 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
         expected_total_count=expected_total,
         enable_consolidation=bool(args.consolidate),
     )
+    from retrieval.dataset_shards.cleanup import CleanupError, maintenance_lock
+    lock = maintenance_lock(backend, "consolidating ingest" if args.consolidate else "ingest")
+    try:
+        lock.__enter__()                              # held until the process exits this function
+    except CleanupError as exc:
+        return _fail(str(exc))
     entry = _session.registry_entry(
         layout, backend, fingerprint=fingerprint, source_path=str(Path(spec.path).resolve()), status="partial",
-        on_duplicate=args.on_duplicate, store=layout.mode)
+        on_duplicate=args.on_duplicate, store=layout.mode,
+        config_profiles=list(getattr(settings, "CONFIG_PROFILES", []) or []))
     existing = _attach.load_registry(root)["datasets"].get(layout.ledger_id)
     if existing is None or existing.get("status") != "complete":
         _attach.register_dataset(root, entry)          # a crash from here on is visibly partial, never "complete"
@@ -269,9 +356,24 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
     sinks = [ConsoleReporter()]
     if args.events_jsonl:
         sinks.append(JsonlEventSink(args.events_jsonl))
+    limit_docs, chosen = args.limit_docs, None
+    if args.limit_shards is None:
+        _selection.clear_state(layout.cache_dir)          # an unlimited run takes everything
+    if args.limit_shards is not None:
+        from .checkpoint import CheckpointStore
+        try:
+            chosen = _selection.select(spec, limit=args.limit_shards,
+                                       committed=CheckpointStore(system.db).committed(layout.ledger_id),
+                                       cache_dir=layout.cache_dir, fingerprint=fingerprint)
+        except (OSError, ValueError) as exc:
+            return _fail(str(exc), 2)
+        print(f"[massingest] {_selection.describe(chosen)}", flush=True)
+        if not chosen.covers_everything:
+            limit_docs = chosen.record_limit if limit_docs is None else min(limit_docs, chosen.record_limit)
     config = IngestConfig(
         dataset=dataset, batch_size=batch_size, embed_batch_size=embed_batch,
-        progress_every=args.progress_interval, limit_docs=args.limit_docs,
+        progress_every=args.progress_interval, limit_docs=limit_docs,
+        read_past_limit=chosen is None,
         embed_length_sort=not args.no_embed_length_sort, total_hint=args.total_hint or expected_total,
     )
     try:
@@ -294,6 +396,14 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
         for sink in sinks:
             if hasattr(sink, "close"):
                 sink.close()
+        if chosen is not None:          # also printed after an interrupted or failed run
+            from .checkpoint import CheckpointStore
+            done = _selection.progress(chosen.counts, chosen.available,
+                                       CheckpointStore(system.db).committed(layout.ledger_id))
+            print(f"[massingest] Source shards: consumed this run {done['consumed'] - chosen.first} of "
+                  f"{chosen.selected} selected | consumed in total {done['consumed']} of {done['available']} | "
+                  f"remaining {done['remaining']}" + (" (one partly consumed)" if done["partially_consumed"] else ""),
+                  flush=True)
 
     try:
         status = _session.finish(system.db, backend, entry, report, root)
@@ -305,6 +415,9 @@ def cmd_ingest(args) -> int:  # pragma: no cover - needs the full runtime (FAISS
         print(f"[massingest] Skipped {report.duplicates_skipped:,} duplicate record(s).")
     if status == "complete":
         print(f"[massingest] COMPLETE: {report.committed_total:,} records committed and verified. Database: {settings.DB_PATH}")
+        if (not args.consolidate and args.on_duplicate != "skip" and len(backend.catalog.list_shards()) > 1
+                and getattr(settings, "SHARD_MANUAL_CONSOLIDATION", True)):
+            print("[massingest] Consolidation is recommended (optional): run shard-consolidate for this source.")
         if layout.mode == "main":
             print("[massingest] The dataset is registered and is searched automatically by recall and the MCP server.")
     else:
@@ -335,11 +448,28 @@ def _inspect_dataset(args, deep: bool):
         report = inspect_dataset(_EmptyDB(), None, entry, dataset=layout.dataset, ledger_id=layout.ledger_id)
         return report, layout
     backend = _attach._default_backend(entry, root) if entry else None
+    state = _selection.load_state(layout.cache_dir)
     fingerprint = None
     if not args.no_source_check:
         fingerprint = _fp.source_fingerprint(spec.path, memo=_fp.FingerprintMemo(layout.memo_path))
-    return inspect_dataset(db, backend, entry, dataset=layout.dataset, ledger_id=layout.ledger_id,
-                           current_fingerprint=fingerprint, deep=deep), layout
+    report = inspect_dataset(db, backend, entry, dataset=layout.dataset, ledger_id=layout.ledger_id,
+                             current_fingerprint=fingerprint, deep=deep)
+    if state and report.facts.get("committed") is not None:
+        report.facts["source_shards"] = _selection.progress(
+            state.get("counts", []), int(state.get("available", 0)), report.facts["committed"])
+    return report, layout
+
+
+def _committed_on_disk(layout) -> int:
+    """Committed records of an existing dataset, read without creating or changing anything."""
+    if not layout.db_path.is_file():
+        return 0
+    from .checkpoint import CheckpointStore
+    db = _session.open_readonly_db(layout.db_path)
+    try:
+        return CheckpointStore(db).committed(layout.ledger_id)
+    finally:
+        db.conn.close()
 
 
 class _EmptyDB:
@@ -365,6 +495,9 @@ def _print_report(report, layout, as_json: bool) -> None:
     if facts.get("committed") is not None:
         extra = f", {facts['shard_records']:,} in shards" if "shard_records" in facts else ""
         print(f"Records : {facts['committed']:,} committed ({facts.get('ledger', 0):,} in the source ledger{extra})")
+    shards = facts.get("source_shards")
+    if shards:
+        print(f"Source shards: {shards['consumed']} of {shards['available']} consumed, {shards['remaining']} remaining")
     for finding in report.findings:
         print(f"  [{finding.level.upper():7}] {finding.code}: {finding.message}")
 
@@ -390,7 +523,9 @@ def cmd_verify(args) -> int:  # pragma: no cover - needs the full runtime
 def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    if argv and argv[0] == "ingest":
+    # Set before the profile default below writes MEMORY_CONFIG_PROFILES.
+    user_chose = _profiles.ENV_VAR in os.environ or any(a.startswith("--config-profile") for a in argv)
+    if argv and argv[0] in ("ingest", "shard-consolidate"):
         # Must precede any import of cache.config (see massingest.profiles).
         try:
             decision = _profiles.apply_default_profiles(argv[1:])
@@ -400,12 +535,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if decision.applied:
             print(f"[massingest] Settings profiles: {decision.env_value or '(none)'} ({decision.reason})", flush=True)
     args = parser.parse_args(argv)
+    args.user_chose_profiles = user_chose
+    try:
+        return _dispatch(args)
+    except (EOFError, lzma.LZMAError) as exc:      # gzip, bzip2 and xz raise these, not OSError
+        print(f"[massingest] cannot read source: compressed file is truncated or corrupt ({exc})", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args) -> int:
     if args.command == "inspect":
         return cmd_inspect(args)
     if args.command == "status":
         return cmd_status(args)
     if args.command == "verify":
         return cmd_verify(args)
+    if args.command.startswith("shard-"):
+        from .shards import run
+        return run(args)
     return cmd_ingest(args)
 
 

@@ -28,3 +28,5 @@ memory.index
 probulator-output/
 query_history.json
 relevance_data.json
+# downloaded model weights are never committed
+memory/models/

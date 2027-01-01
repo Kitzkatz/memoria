@@ -101,7 +101,7 @@ def test_registry_basics():
     assert {"longmemeval", "locomo", "cuad", "obsidian", "github", "massingest", "probulator"} <= set(R.REGISTRY)
     for spec in R.REGISTRY.values():
         assert spec.category in R.CATEGORIES and spec.title and spec.summary
-        assert any(f.dataset_input for f in spec.fields) or spec.id in ("selftest", "distributed_selftest"), spec.id          # these two take no dataset
+        assert any(f.dataset_input for f in spec.fields) or spec.id in ("selftest", "distributed_selftest", "shard_triple_vet"), spec.id          # these take no dataset
     json.dumps(R.listing())                                            # fully serialisable for the API
 
 
@@ -170,10 +170,6 @@ def test_shell_line_quotes_arguments():
     assert "'two words'" in s.shell_line({"a": "two words"})
 
 
-def test_registry_contains_only_supported_adapters():
-    assert "cuad" in R.REGISTRY
-    assert "longmemeval" in R.REGISTRY
-
 
 def test_real_massingest_command():
     cmd = R.get("massingest").build_command(
@@ -187,10 +183,13 @@ def test_real_massingest_command():
 
 # ------------------------------------------------------------------ validation
 
-def test_validate_required_types_choices_and_unknown(tmp_path):
+def test_validate_required_types_choices_and_unknown(tmp_path, monkeypatch):
+    # The default dataset is a relative file name: run from an empty folder so that
+    # a copy of the dataset in the checkout cannot change the result.
+    monkeypatch.chdir(tmp_path)
     s = R.get("longmemeval")
-    errs = s.validate({})
-    assert any("Dataset file" in e and "not found" in e for e in errs) or any("required" in e for e in errs)
+    assert any("Dataset file" in e and "not found" in e for e in s.validate({}))
+    assert any("Dataset file is required" in e for e in s.validate({"dataset": ""}))
     f = tmp_path / "d.json"
     f.write_text("[]")
     assert s.validate({"dataset": str(f)}) == []

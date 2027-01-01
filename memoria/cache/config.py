@@ -77,7 +77,10 @@ def _load_user_config() -> dict[str, Any]:
     config_path = _ensure_user_config()
 
     with config_path.open("rb") as handle:
-        data = tomllib.load(handle)
+        try:
+            data = tomllib.load(handle)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid TOML in {config_path}: {exc}") from exc
 
     if not isinstance(data, dict):
         raise ValueError(
@@ -181,6 +184,8 @@ class Settings(BaseModel):
     CHAT_TEMPLATE_FILE: str = "llama3.txt"
     VECTOR_DIM: int = 384
     CHAT_MODEL: str = "mistral"
+    # Ask the LLM to add entities, relationships and metadata to every stored memory.
+    LLM_ENRICHMENT: bool = False
     LLM_URL: str = "http://localhost:8080"
     LLM_ENDPOINT: str = "/v1/completions"
     LLM_MAX_TOKENS: int = 256
@@ -201,6 +206,9 @@ class Settings(BaseModel):
     #                 a debug log if the library is missing or fails to load.
     DB_COMPRESSION: str = "none"
     DB_ZSTD_LIBRARY: str = ""
+    # Load indexes without identity/checksum checks (for indexes built by older versions).
+    # Deleting paths (consolidation, cleanup) always verify.
+    SKIP_INDEX_INTEGRITY_CHECK: bool = False
     DB_ZSTD_RUN_VACUUM: bool = True
 
     # -------------------------
@@ -303,6 +311,11 @@ class Settings(BaseModel):
     HYDRA_DENSE_WEIGHT: float = 0.5
     HYDRA_SPARSE_WEIGHT: float = 0.5
     HYDRA_GRAPH_WEIGHT: float = 0.25
+    # "max" (shipped): dense/sparse are divided by each head's best score; "minmax": every head is min-max scaled over its
+    # own candidate list. Measured on synthetic corpora (docs/FUSION.md): max-scaling lets the head with the widest score
+    # spread (BM25) decide the ranking regardless of weights; min-max lets the weights balance the heads.
+    HYDRA_NORMALIZATION: str = "max"
+    HYDRA_DENSE_SCORE: str = "inverse_distance"   # or "cosine" (1 - squared_L2/2, valid for unit-length embeddings)
     HYDRA_SOURCE_LIMIT_FACTOR: int = 2
     HYDRA_SECOND_PASS_ENABLED: bool = True
     HYDRA_DIAGNOSTIC_TOP_N: int = 10
@@ -476,9 +489,38 @@ class Settings(BaseModel):
     DATASET_AUTO_ATTACH: bool = True
     DATASET_SHARD_SIZE: int = 500_000
     DATASET_SHARD_MAX_LOADED: int = 2
+    # While a shard is being filled its FAISS file is rewritten only when the unsaved vectors reach this many MiB
+    # or the already-saved size, whichever is larger (total bytes written <= ~2x the final index). The journal rebuilds
+    # anything unsaved after a crash. 0 = rewrite after every batch (the pre-2.0 behaviour; quadratic cost).
+    DATASET_SHARD_PERSIST_MIN_MIB: int = 64
     # Free memory the rolling shard merge must find before converting a shard
     # (legacy name of MEMCLAMP_RESERVE_MIB; see the memclamp subsystem).
     DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB: int = 4096
+    # Consolidate during every mass ingestion, without --consolidate.
+    SHARD_AUTO_CONSOLIDATION: bool = False
+    # Allow consolidation the user asks for (shard-consolidate, ingest --consolidate).
+    SHARD_MANUAL_CONSOLIDATION: bool = True
+    # Remove redundant files (retired journals, stages duplicating a Flat source) automatically.
+    # Needs SHARD_DELETION_ENABLED and SHARD_CLEANUP_CONFIRMATION = false. Never removes Flat sources.
+    SHARD_AUTO_CLEANUP: bool = False
+    # Permit removal of shard data at all. Off keeps everything.
+    SHARD_DELETION_ENABLED: bool = False
+    # Manual cleanup needs the token from its preview (off: --yes is enough).
+    SHARD_CLEANUP_CONFIRMATION: bool = True
+    # Working memory a consolidation step may add, in MiB. Re-read at batch boundaries;
+    # ``shard-clamp`` sets a per-dataset value that wins over this one.
+    SHARD_MEMORY_CLAMP_MIB: int = 4096
+    SHARD_MEMORY_CLAMP_MIN_MIB: int = 256
+    SHARD_MEMORY_CLAMP_MAX_MIB: int = 0          # 0 = physical memory
+    SHARD_MEMORY_HEADROOM_MIB: int = 1024        # always left free for everything else
+    SHARD_RUNTIME_CLAMP_ADJUSTMENT: bool = True
+    # FAISS threads used while consolidating; 0 keeps the FAISS default.
+    SHARD_CONSOLIDATION_THREADS: int = 0
+    # Memory-map shard indexes where FAISS supports it.
+    SHARD_MMAP: bool = True
+    # Vectors used to train the shared consolidation codebook. A smaller corpus is used in full;
+    # either way at least 39 x FAISS_NLIST vectors are needed.
+    SHARD_CODEBOOK_SAMPLE_SIZE: int = 1_000_000
 
     # -------------------------
     # Finalizer
@@ -791,7 +833,7 @@ def _build_settings() -> Settings:
     for name, reason in retired_unsupported.items():
         if name in config:
             warnings.warn(
-                f"{name} is no longer an active setting: {reason}.",
+                f"{name} in {_user_config_path()} is no longer an active setting: {reason}.",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -800,7 +842,7 @@ def _build_settings() -> Settings:
     for name, value in config.items():
         if name not in known_keys and not isinstance(value, dict):
             warnings.warn(
-                f"Unknown setting {name!r} in config.toml is ignored (typo?).",
+                f"Unknown setting {name!r} in {_user_config_path()} is ignored (typo?).",
                 RuntimeWarning,
                 stacklevel=2,
             )

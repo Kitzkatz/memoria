@@ -1,7 +1,7 @@
 """Memoria mass-ingestion subsystem.
 
 The checkpointed, journaled, sharded, pipelined ingestion architecture that was
-proven on a 138-million-record ingestion, packaged as a reusable,
+proven on a 100M+ record ingestion, packaged as a reusable,
 source-agnostic subsystem:
 
     sources      -- streaming readers (TSV / JSONL / JSON array, plain/gz/bz2/xz,

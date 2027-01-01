@@ -129,7 +129,7 @@ def test_index_manager_lru_is_a_hard_loaded_index_bound(tmp_path, monkeypatch):
         peak = 0
         saves = 0
 
-        def __init__(self, dim, index_path=None):
+        def __init__(self, dim, index_path=None, autosave=True, mmap=False):
             self.index_path = index_path
             type(self).active += 1
             type(self).peak = max(type(self).peak, type(self).active)

@@ -66,7 +66,7 @@ class MemorySystem:
     # Public API - All signatures unchanged
     # -------------------------------------
 
-    def store(self, text, metadata=None):
+    def store(self, text, metadata=None, memory_type=None):
         """
         Store a single memory.
 
@@ -84,7 +84,7 @@ class MemorySystem:
             except Exception as e:
                 debug(f"[Plugin] pre-store hook error: {e}")
 
-        mem_id = handle_store(self, text, metadata=metadata)
+        mem_id = handle_store(self, text, metadata=metadata, memory_type=memory_type)
 
         # Post-store hook
         if self.plugin_manager:
@@ -99,7 +99,7 @@ class MemorySystem:
 
         return mem_id
 
-    def store_many(self, texts, metadatas=None, skip_embedding_build=False):
+    def store_many(self, texts, metadatas=None, skip_embedding_build=False, memory_type=None):
         """
         Store multiple memories.
 
@@ -123,8 +123,7 @@ class MemorySystem:
             self,
             texts,
             metadatas=metadatas,
-            skip_embedding_build=skip_embedding_build,
-        )
+            skip_embedding_build=skip_embedding_build, memory_type=memory_type)
 
         # Post-store hook for batch
         if self.plugin_manager:
@@ -170,7 +169,7 @@ class MemorySystem:
 
     def ingest_code(self, directory: str, max_files: int = 1000):
         """Ingest a codebase."""
-        self.code_worker.ingest_codebase(directory, max_files)
+        return self.code_worker.ingest_codebase(directory, max_files)
 
     def register_embedding(self, mem_id, vector):
         """Register an embedding for a memory."""

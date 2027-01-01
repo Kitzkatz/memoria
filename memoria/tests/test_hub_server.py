@@ -84,7 +84,7 @@ def test_token_is_enforced_when_configured(tmp_path, data):
     assert call(secured, "GET", "/api/meta")[0] == 401
     assert call(secured, "GET", "/api/meta", headers={"X-Hub-Token": "wrong"})[0] == 401
     assert call(secured, "GET", "/api/meta", headers={"X-Hub-Token": "s3cret"})[0] == 200
-    assert call(secured, "GET", "/api/meta?token=s3cret")[0] == 200
+    assert call(secured, "GET", "/api/meta?token=s3cret")[0] == 401      # never accepted from a URL
     assert call(secured, "POST", "/api/preview", {"adapter": "massingest"}, headers={"X-Hub-Token": "s3cret"})[0] == 200
     assert call(secured, "GET", "/")[0] == 200                          # the page itself holds no secrets
 
@@ -219,8 +219,8 @@ def test_job_lifecycle_through_the_api(app, data):
     assert call(app, "GET", f"/api/jobs/{job_id}")[0] == 400
 
 
-def test_invalid_job_returns_the_plan_errors(app):
-    status, body = call(app, "POST", "/api/jobs", {"adapter": "longmemeval", "values": {"dataset": "/nope.json"}})
+def test_invalid_job_returns_the_plan_errors(app, data):
+    status, body = call(app, "POST", "/api/jobs", {"adapter": "longmemeval", "values": {"dataset": str(data / "nope.json")}})
     assert status == 400 and body["plan"]["errors"]
 
 

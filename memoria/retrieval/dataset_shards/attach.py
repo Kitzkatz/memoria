@@ -135,8 +135,8 @@ def check_consistency(db, backend, entry: Dict[str, Any]) -> Dict[str, int]:
         raise AttachError(
             f"Dataset {entry.get('dataset')!r} is not in a consistent state: "
             f"checkpoint={committed:,}, ledger={ledger:,}, vectors={vectors:,}. "
-            "An ingestion may be running or was interrupted; run `memory ingest-verify` "
-            "and resume the ingestion with the same command."
+            "An ingestion may be running or was interrupted (the shard index file lags the database until the "
+            "ingestion completes or is resumed); run `memory ingest-verify` and resume the ingestion with the same command."
         )
     return {"committed": committed, "ledger": ledger, "vectors": vectors}
 

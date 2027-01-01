@@ -117,6 +117,14 @@ class DatasetShardJournal:
 
         return start, count, dimension
 
+    @staticmethod
+    def _is_zero_from(handle, offset: int) -> bool:
+        handle.seek(offset)
+        while chunk := handle.read(1 << 20):
+            if chunk.count(0) != len(chunk):
+                return False
+        return True
+
     def scan(self, shard_id: str, *, truncate_partial_tail: bool = True) -> List[JournalFrame]:
         """Read frame metadata without loading vector payloads or hashing them."""
         path = self.path_for(shard_id)
@@ -151,6 +159,14 @@ class DatasetShardJournal:
 
                 magic, metadata_len, vector_len, digest = _HEADER.unpack(header)
                 if magic != _MAGIC:
+                    # A power cut can extend the file without its data reaching disk. An all-zero
+                    # tail holds nothing, so it is the same case as a short tail.
+                    if truncate_partial_tail and self._is_zero_from(handle, offset):
+                        handle.truncate(offset)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        file_size = offset
+                        break
                     raise RuntimeError(f"Invalid journal frame marker: {path} at {offset}")
                 if metadata_len <= 0 or vector_len <= 0:
                     raise RuntimeError(f"Invalid journal frame lengths: {path} at {offset}")
@@ -355,9 +371,17 @@ class DatasetShardJournal:
             metadata, vectors = self.read_frame(frame)
             yield frame, metadata, vectors
 
+    def forget(self, shard_id: str) -> None:
+        """Drop cached frame metadata for a shard."""
+        self._frames.pop(shard_id, None)
+        self._scan_sizes.pop(shard_id, None)
+
     def list_frames(self) -> List[JournalFrame]:
+        """Frames of unretired shards; a retired shard's journal is never replayed."""
         frames = []
         for manifest in self.catalog.list_shards():
+            if (self.catalog._shard_path(manifest["shard_id"]) / "retired.json").is_file():
+                continue
             frames.extend(self.scan(manifest["shard_id"]))
         return sorted(frames, key=lambda item: item.start_offset)
 

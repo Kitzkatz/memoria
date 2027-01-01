@@ -115,9 +115,9 @@ class MemoryDB:
         with self._conn.lock:
             return crud.count(self._conn.conn)
 
-    def latest(self, limit=10):
+    def latest(self, limit=10, memory_type=None):
         with self._conn.lock:
-            return crud.latest(self._conn.conn, limit)
+            return crud.latest(self._conn.conn, limit, memory_type)
 
     # ---- Maintenance ----
 

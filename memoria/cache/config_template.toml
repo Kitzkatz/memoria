@@ -50,6 +50,8 @@ CHAT_TEMPLATE_FILE = "llama3.txt"
 VECTOR_DIM = 384
 
 CHAT_MODEL = "mistral"
+# Ask the LLM to enrich every stored memory (needs the server below; slows ingestion).
+LLM_ENRICHMENT = false
 LLM_URL = "http://localhost:8080"
 LLM_ENDPOINT = "/v1/completions"
 LLM_MAX_TOKENS = 256
@@ -130,6 +132,8 @@ CHUNK_SEARCH_OVERSAMPLE = 4
 HYDRA_DENSE_WEIGHT = 0.5
 HYDRA_SPARSE_WEIGHT = 0.5
 HYDRA_GRAPH_WEIGHT = 0.25
+HYDRA_NORMALIZATION = "max"
+HYDRA_DENSE_SCORE = "inverse_distance"
 HYDRA_SOURCE_LIMIT_FACTOR = 2
 HYDRA_SECOND_PASS_ENABLED = true
 HYDRA_DIAGNOSTIC_TOP_N = 10
@@ -200,6 +204,9 @@ QUERY_CANCEL_PENDING = false
 # Detect the memory type of a query and route its signals accordingly.
 USE_TYPE_DETECTION = true
 
+# Server access (bind rules, MEMORIA_API_KEY, MEMORIA_ALLOWED_HOSTS, MEMORIA_INGEST_ROOTS) is set with
+# environment variables, not in this file. See Security.md.
+#
 # HTTP API: CORS is off by default. Credentials are only sent when CORS_ORIGINS
 # lists explicit origins (not "*").
 ENABLE_CORS = false
@@ -433,13 +440,37 @@ DATASET_SHARD_ROOT = "dataset_shards"
 DATASET_SHARDING_ENABLED = false
 DATASET_SHARD_SIZE = 500000
 DATASET_SHARD_MAX_LOADED = 2
+DATASET_SHARD_PERSIST_MIN_MIB = 64
 DATASET_AUTO_ATTACH = true
 DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB = 4096
+SHARD_AUTO_CONSOLIDATION = false
+SHARD_MANUAL_CONSOLIDATION = true
+# Automatic cleanup also needs SHARD_DELETION_ENABLED and SHARD_CLEANUP_CONFIRMATION = false.
+# It never removes Flat sources.
+SHARD_AUTO_CLEANUP = false
+# Permit removal of shard data at all.
+SHARD_DELETION_ENABLED = false
+SHARD_CLEANUP_CONFIRMATION = true
+# Working memory a consolidation step may add (MiB), its bounds, and what stays free.
+SHARD_MEMORY_CLAMP_MIB = 4096
+SHARD_MEMORY_CLAMP_MIN_MIB = 256
+SHARD_MEMORY_CLAMP_MAX_MIB = 0
+SHARD_MEMORY_HEADROOM_MIB = 1024
+SHARD_RUNTIME_CLAMP_ADJUSTMENT = true
+SHARD_MMAP = true
+SHARD_CONSOLIDATION_THREADS = 0
+# Codebook training sample; needs at least 39 x FAISS_NLIST vectors.
+SHARD_CODEBOOK_SAMPLE_SIZE = 1000000
 
 BULK_INGEST = false
 
 DB_COMPRESSION = "none"
 DB_ZSTD_LIBRARY = ""
+
+# Load indexes built by older versions without the embedding-model and checksum checks.
+# Only use it for indexes you know were built with the current embedding model:
+# a different model of the same dimension loads fine and returns wrong results.
+SKIP_INDEX_INTEGRITY_CHECK = false
 DB_ZSTD_RUN_VACUUM = true
 
 EMBEDDER_BACKEND = "torch"

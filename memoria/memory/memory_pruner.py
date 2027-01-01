@@ -125,10 +125,16 @@ class MemoryPruner:
             # If we pruned something and not dry run, rebuild the FAISS index
             if pruned_count > 0 and not dry_run:
                 debug("[MemoryPruner] Rebuilding FAISS index after pruning...")
-                self.vector_store.rebuild_from_db(
-                    self.db,
-                    self.embedding_cache,
-                )
+                try:
+                    self.vector_store.rebuild_from_db(
+                        self.db,
+                        self.embedding_cache,
+                    )
+                except RuntimeError as exc:       # uncached vectors: drop only the pruned ones
+                    debug(f"[MemoryPruner] full rebuild skipped ({exc}); removing pruned ids")
+                    for pruned_id in pruned_ids:
+                        self.vector_store.remove(pruned_id)
+                    self.vector_store.save()
 
             if pruned_ids and not dry_run:
                 try:

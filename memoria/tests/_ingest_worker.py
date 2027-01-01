@@ -3,6 +3,7 @@
 usage: python _ingest_worker.py WORKDIR SOURCE N_DELAY_MS [on_duplicate]
 """
 import hashlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,9 @@ def main():
     from cache.config import settings
     settings.DB_PATH = str(workdir / "store" / "memory.db")
     (workdir / "store").mkdir(parents=True, exist_ok=True)
+    # Pinned: 8-dimension test vectors cannot use whatever index profile the caller happens to run.
+    settings.FAISS_INDEX_TYPE = os.environ.get("KILL_INDEX_TYPE", "flat")
+    settings.FAISS_NLIST, settings.FAISS_M, settings.FAISS_NBITS, settings.FAISS_TRAIN_SAMPLE_SIZE = 1, 4, 2, 39
     from db.facade import MemoryDB
     from massingest import backends, fingerprint, session
     from massingest.pipeline import IngestConfig
@@ -48,7 +52,7 @@ def main():
     spec = SourceSpec(str(source))
     fp = fingerprint.source_fingerprint(source)
     root = shard_root(workdir / "store")
-    backend = DatasetShardBackend(root, "kill_ds", 10, DIM, fp)
+    backend = DatasetShardBackend(root, "kill_ds", int(os.environ.get("KILL_SHARD_SIZE", "10")), DIM, fp)
     layout = session.resolve_layout("killtest", str(source), mode="main", settings_db_path=settings.DB_PATH)
     entry = session.registry_entry(layout, backend, fingerprint=fp, source_path=str(source), status="partial")
     from retrieval.dataset_shards import attach

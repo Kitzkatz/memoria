@@ -310,7 +310,7 @@ def test_progress_for_a_finished_job_is_rebuilt_from_its_log(tmp_path, mgr):
 
 INGEST_BLOCK = """
 [INGEST] COMMIT CONFIRMED | 12:00:00
-       Overall progress : 1,234,567/100,000,000 (12.35%)
+       Overall progress : 1,234,567/100,000,000 (1.23%)
        Completed shards : 2
        Shard progress   : 234,567/500,000 (46.91%) [open]
        Active throughput: 127.3 committed docs/sec
@@ -329,7 +329,7 @@ def test_ingest_progress_block_is_parsed():
     for line in INGEST_BLOCK.splitlines():
         t.feed(line)
     s = t.snapshot()["state"]
-    assert s["committed"] == 1234567 and s["total"] == 10000000 and s["pct"] == 12.35
+    assert s["committed"] == 1234567 and s["total"] == 100000000 and s["pct"] == 1.23
     assert s["completed_shards"] == 2 and s["shard_pct"] == 46.91 and s["rate"] == 127.3 and s["eta"] == "12d 3h 4m"
     assert s["embedded_docs"] == 1200000 and s["embed_rate"] == 127.6 and s["db_docs"] == 1234567 and s["faiss_docs"] == 1234567
     assert s["window_rate"] == 127.4 and s["main_thread"] == {"embed": 91.0, "journal_write": 4.0, "fts5": 2.0, "other": 1.0}

@@ -69,7 +69,8 @@ def final_report(workdir, source):
     layout = S.resolve_layout("killtest", str(source), mode="main", settings_db_path=str(workdir / "store" / "memory.db"))
     root = shard_root(workdir / "store")
     entry = A.load_registry(root)["datasets"][layout.ledger_id]
-    backend = DatasetShardBackend(root, "kill_ds", 10, 8, fingerprint.source_fingerprint(source))
+    backend = DatasetShardBackend(root, "kill_ds", int(os.environ.get("KILL_SHARD_SIZE", "10")), 8,
+                                  fingerprint.source_fingerprint(source))
     report = V.inspect_dataset(db, backend, entry, dataset="killtest", ledger_id=layout.ledger_id,
                                current_fingerprint=fingerprint.source_fingerprint(source), deep=True)
     return db, layout, report
@@ -136,3 +137,27 @@ def test_killing_twice_in_a_row_still_converges(tmp_path):
     assert resume.returncode == 0 and f"DONE status=complete committed={N}" in out, out
     _, _, report = final_report(tmp_path, source)
     assert report.state == V.COMPLETE and report.ok
+
+
+@pytest.mark.parametrize("threshold", [13, 45, 61])
+def test_kill_resume_with_ivfpq_shards(tmp_path, monkeypatch, threshold):
+    """Same guarantee when vectors pass through the IVF-PQ training buffer (50-vector shards, training at 39)."""
+    from cache.config import settings
+    n = 120
+    for key, value in (("KILL_INDEX_TYPE", "ivfpq"), ("KILL_SHARD_SIZE", "50")):
+        monkeypatch.setenv(key, value)
+    for key, value in (("FAISS_INDEX_TYPE", "ivfpq"), ("FAISS_NLIST", 1), ("FAISS_M", 4), ("FAISS_NBITS", 2),
+                       ("FAISS_TRAIN_SAMPLE_SIZE", 39)):
+        monkeypatch.setattr(settings, key, value)
+    source = tmp_path / "corpus.tsv"
+    write_tsv(source, n)
+    if kill_at(tmp_path, source, threshold) == 0:
+        pytest.skip("the worker finished before it could be killed")
+    resume = spawn(tmp_path, source, delay_ms=0)
+    out, _ = resume.communicate(timeout=120)
+    assert resume.returncode == 0 and f"DONE status=complete committed={n}" in out, out
+    db, layout, report = final_report(tmp_path, source)
+    assert report.state == V.COMPLETE and report.ok, [f.__dict__ for f in report.findings]
+    assert report.facts["vectors"] == n
+    with db.lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == n

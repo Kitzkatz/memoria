@@ -287,6 +287,23 @@ def _build() -> Dict[str, AdapterSpec]:
     ))
 
     specs.append(AdapterSpec(
+        id="shard_triple_vet", title="Shard consolidation triple check", category="diagnostic",
+        summary="Functional, memory and crash/deletion-safety passes on disposable synthetic data; never opens your indexes.",
+        entry=("tools/shard_triple_vet.py",), parser="generic", settings_aware=False,
+        dataset_help="Nothing to select: the data is generated.",
+        result_globs=(), tags=("shards", "verification"),
+        fields=[
+            Field("scale", "Scale", "choice", "--scale", "quick", "quick: 20k records. standard: 200k. large: 1M.",
+                  group="Run", choices=("quick", "standard", "large")),
+            Field("only", "Only this group", "choice", "--only", None, group="Run",
+                  choices=("functional", "resources", "scaling", "safety", "recovery", "deletion")),
+            Field("workdir", "Work folder (empty; put it on the disk to test)", "text", "--workdir", None,
+                  group="Run", must_exist=False),
+            Field("max_ram", "RAM limit per step (MiB)", "int", "--max-ram-mib", 8192, group="Run"),
+        ],
+    ))
+
+    specs.append(AdapterSpec(
         id="obsidian", title="Obsidian vault", category="ingest",
         summary="Ingest a vault with frontmatter, wiki-links, tasks and section chunking preserved as metadata.",
         entry=("hub/launchers/obsidian_ingest.py",), parser="generic",
@@ -352,6 +369,8 @@ def _build() -> Dict[str, AdapterSpec]:
             Field("consolidate", "Consolidate shards when complete", "bool", "--consolidate", False, group="Ingest", advanced=True),
             Field("no_autoconfig", "Disable automatic sizing", "bool", "--no-autoconfig", False, group="Ingest", advanced=True),
             Field("limit_docs", "Limit documents", "int", "--limit-docs", None, group="Ingest"),
+            Field("limit_shards", "Limit source shards this run", "int", "--limit-shards", None,
+                  "Consume at most this many shard files from a folder source; run again for the next ones.", group="Ingest"),
             Field("total_hint", "Total records (for % / ETA)", "int", "--total-hint", None, group="Ingest"),
             Field("progress_interval", "Progress every (batches)", "int", "--progress-interval", 10, group="Ingest", advanced=True),
             Field("fts5", "Keep FTS5 current", "bool", "--fts5", False, group="Ingest"),

@@ -11,12 +11,12 @@ import time
 import shutil
 import subprocess
 import pickle
-from cache.pickle_integrity import verify_pickle, write_checksum
 from pathlib import Path
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from cache.pickle_integrity import verify_pickle, write_checksum
 from core.logger import debug
 from shared.memory_interface import MemoryInterface
 from benchmark.batch_loader import BatchLoader

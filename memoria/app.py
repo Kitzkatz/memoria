@@ -30,6 +30,7 @@ from routes.benchmark import router as benchmark_router
 from core.logger import info, debug
 from cache.config import settings
 from _version import __version__
+from shared import http_guard
 
 
 # ─────────────────────────────────────────────
@@ -77,7 +78,6 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-
 # ─────────────────────────────────────────────
 # CORS (optional — enable for web clients)
 # ─────────────────────────────────────────────
@@ -93,6 +93,9 @@ if getattr(settings, "ENABLE_CORS", False):
         allow_headers=["*"],
     )
     info("[App] CORS enabled", category="app")
+
+# Installed after CORS so that it runs first: preflights are checked too.
+http_guard.install(app)
 
 
 # ─────────────────────────────────────────────

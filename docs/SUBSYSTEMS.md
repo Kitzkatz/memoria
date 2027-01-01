@@ -4,7 +4,7 @@ Each lives in its own package, is off or behaviour-identical by default, and has
 
 | package | what | switch |
 |---|---|---|
-| `memclamp/` | the memory clamp (formerly hard-wired in the shard code), now configurable and pluggable | `MEMCLAMP_*` |
+| `memclamp/` | the memory clamp, configurable and pluggable | `MEMCLAMP_*` |
 | `blackboard/fts5_pure.py` | `fts5_sparse`: a *pure* SQLite-FTS5 retrieval worker for every adapter | `--retrieval-mode fts5_sparse`, `FTSW_*` |
 | `distributed/` | spread embedding over several computers | `DIST_ENABLED` (default off) |
 | `perf/` | FLOPs / GOPS accounting | `PERF_*` (on; measurement only) |
@@ -14,10 +14,7 @@ Each lives in its own package, is off or behaviour-identical by default, and has
 
 ## memclamp
 
-The reserve gate (`MemAvailable` must exceed a reserve before a rolling shard conversion) and the
-`gc` + `malloc_trim` after it were hard-coded in `retrieval/dataset_shards/index_manager.py`, and the
-reserve was only readable through `getattr(settings, "DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB", 4096)`.
-Now:
+The reserve gate requires `MemAvailable` to exceed a reserve before a rolling shard conversion, then releases memory.
 
 * every knob is a real setting (`MEMCLAMP_ENABLED`, `_STRATEGY`, `_RESERVE_MIB`, `_ON_LOW`, `_WAIT_SECONDS`,
   `_POLL_SECONDS`, `_TRIM_AFTER_RELEASE`, `_RSS_CAP_MIB`, `_BATCH_RESERVE_MIB`, `_ADAPTER_OVERRIDES`) and
@@ -83,7 +80,7 @@ Hook point: `python -m massingest ingest` (one call after the memory system is b
 Analytic cost model for BERT-style encoders (MiniLM-L6: 22.6M params, ~1.6 GFLOP per 74-token passage), a live meter
 reporting **executed vs useful** work (padding waste - the number that justifies length-sorting) and utilisation against a
 peak you provide. Quantised backends (`uint8`/`int8`, including a `model_uint8.onnx` under the plain `onnx` backend, as in the
-`onnx_embedder` profile) are reported as **GOPS**. `python -m perf estimate --docs 138000000 --measured-docs-per-s 127`.
+`onnx_embedder` profile) are reported as **GOPS**. `python -m perf estimate --docs 100000000 --measured-docs-per-s 100`.
 `massingest` prints a `Compute` line with each progress block and a total in the final profile.
 
 ## Input handling

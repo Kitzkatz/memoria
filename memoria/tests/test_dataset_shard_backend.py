@@ -13,13 +13,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from test_massingest_pipeline import runtime  # noqa: F401  (fixture)
+
 
 class _FakeVectorStore:
     """Small persistent FAISS stand-in for recovery protocol tests."""
 
     _persisted = {}
 
-    def __init__(self, dim, index_path=None):
+    def __init__(self, dim, index_path=None, autosave=True, mmap=False):
         self.dim = dim
         self.index_path = index_path
         self.rows = {
@@ -328,7 +330,8 @@ class _RecordingManager:
     def _preflight_memory(self, reserve, what):
         pass
 
-    def prepare_shared_codebook(self, memory_reserve_mib=None, training_vectors=None, training_scope=None):
+    def prepare_shared_codebook(self, memory_reserve_mib=None, training_vectors=None, training_scope=None,
+                                whole_corpus=False):
         self.training = (np.array(training_vectors), training_scope)
         return {"migrated_or_validated_shards": 0}
 
@@ -378,3 +381,81 @@ def test_codebook_requires_an_embedder_and_sources(tmp_path, monkeypatch):
     backend = _backend_with_manager(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="requires the embedder and every source"):
         backend.prepare_shared_codebook(None, None)
+
+
+# ------------------------------------------------------------------ shard index persistence schedule (found by profiling)
+
+class _CountingStore(_FakeVectorStore):
+    """Fake store that behaves like VectorStore for scheduling: `pending` counts unsaved vectors; saves are counted."""
+    saves = 0
+
+    def __init__(self, dim, index_path=None, autosave=True, mmap=False):
+        super().__init__(dim, index_path, autosave)
+        self.pending = 0
+
+    def store_many(self, ids, vectors, persist=True):
+        super().store_many(ids, vectors, persist=persist)
+        self.pending += len(ids)
+
+    def save(self):
+        type(self).saves += 1
+        self.pending = 0
+        return super().save()
+
+
+def _scheduled_backend(tmp_path, monkeypatch, min_mib):
+    monkeypatch.setitem(sys.modules, "retrieval.vector_store", types.SimpleNamespace(VectorStore=_CountingStore))
+    from cache.config import settings
+    monkeypatch.setattr(settings, "DATASET_SHARD_PERSIST_MIN_MIB", min_mib)
+    from retrieval.dataset_shards.backend import DatasetShardBackend
+    _CountingStore.saves = 0
+    return DatasetShardBackend(tmp_path, "sched", 10 ** 9, 4, "fp")
+
+
+def _drive(backend, batches, size):
+    """Append `batches` batches of `size` vectors the way the pipeline does, calling the schedule after each."""
+    shard_id = backend.catalog.get_active_shard()["shard_id"] if backend.catalog.get_active_shard() else backend.catalog.allocate_shard()["shard_id"]
+    store = backend.manager.open_shard(shard_id)
+    saves_at = []
+    total = 0
+    for b in range(batches):
+        ids = np.arange(total + 1, total + size + 1, dtype=np.int64)
+        store.store_many(ids, np.ones((size, 4), dtype=np.float32), persist=False)
+        total += size
+        backend.catalog.update_shard(shard_id, record_count=total)
+        assert backend.catalog.get_shard(shard_id)["record_count"] == total          # the schedule reads this: it must be real
+        before = _CountingStore.saves
+        if backend._persist_on_schedule(shard_id):
+            saves_at.append(total)
+        assert (_CountingStore.saves - before) == (1 if saves_at and saves_at[-1] == total else 0)
+    return saves_at, total
+
+
+def test_persist_schedule_is_a_doubling_one_with_linear_total_writes(tmp_path, monkeypatch):
+    backend = _scheduled_backend(tmp_path, monkeypatch, min_mib=0)               # 0 means every batch (old behaviour)
+    every, total = _drive(backend, 20, 100)
+    assert every == [100 * i for i in range(1, 21)]
+    backend2 = _scheduled_backend(tmp_path / "b", monkeypatch, min_mib=1)
+    # 1 MiB with dim 4 (16 bytes/vector) = 65,536 vectors; batches of 10,000
+    saves, total = _drive(backend2, 60, 10_000)
+    assert saves, "a long run must persist at least once"
+    assert all(b > a * 1.4 for a, b in zip(saves, saves[1:])), saves            # roughly doubling, not every batch
+    written_vectors = sum(saves)
+    assert written_vectors <= 3.5 * total, (written_vectors, total)             # linear: O(n), not the O(n^2) of per-batch saves
+    assert len(saves) < 12
+
+
+def test_a_stale_index_is_rebuilt_from_the_journal_on_resume(runtime, tmp_path, monkeypatch):
+    """The index file may lag by design; recovery must produce the same dataset as an uninterrupted run."""
+    from test_massingest_pipeline import Rig
+    rig = Rig(runtime, tmp_path, monkeypatch, n=25)
+    first = rig.run(cfg={"limit_docs": 15})                                       # stops mid-shard: one shard stays open
+    assert not first.natural_eof and first.stored == 15
+    open_shards = [m["shard_id"] for m in rig.backend.catalog.list_shards() if rig.backend._load_retirement(m["shard_id"]) is None
+                   and m.get("status") != "sealed"]
+    assert open_shards, "the interrupted run must have left an open shard"
+    for shard_id in open_shards:                                                  # only the ACTIVE shard's index may lag; retired ones are persisted
+        _FakeVectorStore._persisted.pop(str(rig.backend.manager._index_path(shard_id)), None)
+        _FakeVectorStore._persisted.pop(rig.backend.manager._index_path(shard_id), None)
+    resumed = rig.run(backend=rig.new_backend())
+    assert resumed.natural_eof and len(rig.db.ledger()) == 25

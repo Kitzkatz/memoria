@@ -80,7 +80,11 @@ The comparison command returns a nonzero exit code when a metric regression is d
 
 ## Security
 
-The Hub is loopback-only by default. Non-loopback operation requires a request token. The server includes Host-header allow-listing, `X-Hub-Request` on mutating requests, no permissive CORS, a strict Content Security Policy, file browsing constrained to configured roots (`--root` / `MEMORIA_HUB_ROOTS`), and command execution restricted to registered adapter specifications.
+The Hub is loopback-only by default. Non-loopback operation requires a token of at least 16 characters
+(`--token` or `MEMORIA_HUB_TOKEN`), sent in `X-Hub-Token`; the page asks for it and it is never put in a URL.
+It reads files only inside the Memoria folder unless you add others with `--root` or `MEMORIA_HUB_ROOTS`, for example
+`python -m hub serve --root ~/datasets --root ~/projects`. Listing any root replaces the default, so add the Memoria
+folder too if you want its bundled tests and datasets. The server includes Host-header allow-listing, `X-Hub-Request` on mutating requests, no permissive CORS, a strict Content Security Policy, file browsing constrained to configured roots (`--root` / `MEMORIA_HUB_ROOTS`), and command execution restricted to registered adapter specifications.
 
 Do not expose the Hub directly to the public internet. Use a trusted network and authenticated reverse proxy/VPN if remote access is needed. Review the current server implementation before changing bind/security settings.
 

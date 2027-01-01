@@ -166,6 +166,7 @@ def inspect_dataset(
                            f"{manifest['shard_id']}: {exc}. Normal after a crash; resuming repairs it.")
                 continue
             pending = [f for f in frames if int(f.start_offset) + int(f.record_count) > committed]
+            backend.journal.forget(manifest["shard_id"])
             if pending:
                 total = sum(int(f.record_count) for f in pending)
                 report.add("info", "uncommitted_batch",
@@ -174,7 +175,26 @@ def inspect_dataset(
             try:
                 actual = int(backend.count())
                 facts["vectors"] = actual
-                if actual != committed:
+                if actual < committed:
+                    journaled = 0
+                    for manifest in manifests:
+                        if (backend.catalog._shard_path(manifest["shard_id"]) / "retired.json").is_file():
+                            continue
+                        try:
+                            journaled += sum(int(f.record_count) for f in
+                                             backend.journal.scan(manifest["shard_id"], truncate_partial_tail=False))
+                        except RuntimeError:
+                            pass
+                    if committed - actual <= journaled:
+                        report.add("warning", "index_behind_journal",
+                                   f"The active shard's index file holds {actual:,} of {committed:,} committed vectors; "
+                                   "the rest are safe in the embedding journal. This is normal during or after an "
+                                   "interrupted ingestion (the index file is refreshed on a schedule); resuming rebuilds it.")
+                    else:
+                        report.add("error", "vector_count_mismatch",
+                                   f"The vector indexes hold {actual:,} vectors but {committed:,} records are committed "
+                                   "and the journal cannot account for the difference.")
+                elif actual != committed:
                     report.add("error", "vector_count_mismatch",
                                f"The vector indexes hold {actual:,} vectors but {committed:,} records are committed.")
             except Exception as exc:

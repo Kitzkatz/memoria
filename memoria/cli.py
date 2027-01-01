@@ -163,6 +163,12 @@ def print_auto_store_status():
     print(f"Max per session: {settings.AUTO_STORE_MAX_PER_SESSION}")
     print(f"Types: {settings.AUTO_STORE_TYPES}")
 
+def _fail(message: str, code: int = 1) -> int:
+    """Report a failed command; main() returns the code and the entry point exits with it."""
+    print(f"Error: {message}")
+    return code
+
+
 def _run_plugin_create():
     """Interactively create a new Memoria plugin."""
 
@@ -278,6 +284,14 @@ def main():
     p_ingest_verify.add_argument("source")
     p_ingest_verify.add_argument("ingest_options", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
 
+    for name, text in (("shard-status", "Consolidation and cleanup status of an ingested source"),
+                       ("shard-consolidate", "Consolidate a completed ingestion's shards"),
+                       ("shard-cleanup", "Preview or (with --confirm) delete redundant shard files"),
+                       ("shard-clamp", "Show or change a dataset's consolidation memory clamp")):
+        p_shard = subparsers.add_parser(name, help=text)
+        p_shard.add_argument("source")
+        p_shard.add_argument("ingest_options", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+
     # ---- store ----
     p_store = subparsers.add_parser("store", help="Store a memory")
     p_store.add_argument("text", type=str, help="Memory text")
@@ -313,8 +327,8 @@ def main():
     # ---- chat ----
     p_chat = subparsers.add_parser("chat", help="Chat with memory (one-turn or interactive)")
     p_chat.add_argument("prompt", nargs="?", default=None, help="User prompt (optional; omit for interactive mode)")
-    p_chat.add_argument("--auto-store", action="store_true", help="Enable auto-store for this chat session")
-    p_chat.add_argument("--no-auto-store", action="store_true", help="Disable auto-store for this chat session")
+    p_chat.add_argument("--auto-store", action="store_true", help="Accepted, but auto-store is not implemented")
+    p_chat.add_argument("--no-auto-store", action="store_true", help="Accepted, but auto-store is not implemented")
 
     # ---- info ----
     subparsers.add_parser("info", help="Show system information and memory statistics")
@@ -329,7 +343,8 @@ def main():
 
     # ---- serve ----
     p_serve = subparsers.add_parser("serve", help="Start the HTTP API server")
-    p_serve.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind")
+    p_serve.add_argument("--host", type=str, default="127.0.0.1",
+                         help="Host to bind (default: loopback). Other addresses require MEMORIA_API_KEY")
     p_serve.add_argument("--port", type=int, default=8000, help="Port to listen on")
     p_serve.add_argument("--reload", action="store_true", help="Enable auto-reload (development)")
 
@@ -380,7 +395,7 @@ def main():
             help="Show most frequent queries instead of recent queries"
         )
     # ---- auto-store (NEW) ----
-    p_autostore = subparsers.add_parser("auto-store", help="Manage auto-store settings")
+    p_autostore = subparsers.add_parser("auto-store", help="Show or set auto-store settings (auto-store itself is not implemented)")
     p_autostore.add_argument("--enable", action="store_true", help="Enable auto-store")
     p_autostore.add_argument("--disable", action="store_true", help="Disable auto-store")
     p_autostore.add_argument("--threshold", type=float, help="Set confidence threshold (0.0-1.0)")
@@ -408,12 +423,20 @@ def main():
     
     args = parser.parse_args()
 
-    if args.command in ("ingest", "ingest-status", "ingest-verify"):
+    if args.command == "serve":           # refuse an unsafe bind before anything is loaded
+        from shared.net_security import require_safe_bind
+        args.host = require_safe_bind(args.host, os.environ.get("MEMORIA_API_KEY"), "MEMORIA_API_KEY")
+
+    if args.command in ("ingest", "ingest-status", "ingest-verify",
+                        "shard-status", "shard-consolidate", "shard-cleanup", "shard-clamp"):
         from massingest import frontdoor
         sys.exit(frontdoor.run(args.command, args.source, args.ingest_options))
 
     if getattr(args, "plugin_action", None) == "create":
-        _run_plugin_create()
+        try:
+            _run_plugin_create()
+        except (EOFError, KeyboardInterrupt):
+            return _fail("plugin create is interactive and was cancelled before it finished.")
         return
 
     try:
@@ -441,8 +464,7 @@ def main():
             with open(args.file, "r", encoding="utf8") as f:
                 texts = json.load(f)
             if not isinstance(texts, list):
-                print("Error: JSON file must contain a list of strings.")
-                return
+                return _fail("JSON file must contain a list of strings.")
             ids = interface.remember_many(texts)
             print(f"Stored {len(ids)} memories")
 
@@ -452,9 +474,9 @@ def main():
 
         elif args.command == "update-goal":
             if not args.progress and not args.status:
-                print("Error: At least one of --progress or --status is required.")
-                return
-            interface.update_goal(args.goal_id, progress=args.progress, status=args.status)
+                return _fail("At least one of --progress or --status is required.", 2)
+            if interface.update_goal(args.goal_id, progress=args.progress, status=args.status) == 0:
+                return _fail(f"No goal with ID {args.goal_id}.")
             print(f"Goal {args.goal_id} updated.")
 
         elif args.command == "list-goals":
@@ -473,6 +495,8 @@ def main():
             if args.prompt:
                 # One-shot chat
                 response = interface.chat(args.prompt, auto_store=auto_store_override)
+                if not response:
+                    return _fail(f"No response from the LLM. Check that a server is running at {settings.LLM_URL}.")
                 print(response)
             else:
                 # Interactive chat mode
@@ -492,7 +516,7 @@ def main():
                             response = interface.chat(user_input, auto_store=auto_store_override)
                             print(f"Assistant: {response}")
                             print("-" * 50)
-                    except KeyboardInterrupt:
+                    except (KeyboardInterrupt, EOFError):     # Ctrl-C, Ctrl-D, end of piped input
                         print("\nGoodbye.")
                         break
                     except Exception as e:
@@ -514,8 +538,7 @@ def main():
             graph_search = interface.controller.system.graph_search
             entity = graph_search.find_entity(args.entity)
             if not entity:
-                print(f"Entity '{args.entity}' not found.")
-                return
+                return _fail(f"Entity '{args.entity}' not found.")
             neighbors = graph_search.neighbors(args.entity, depth=args.depth)
             print(f"Neighbors of '{args.entity}' (depth {args.depth}):")
             for n in neighbors:
@@ -538,16 +561,14 @@ def main():
 
         elif args.command == "serve":
             if not HAS_UVICORN:
-                print("Error: uvicorn is not installed. Install with 'pip install uvicorn[standard]'")
-                return
+                return _fail("uvicorn is not installed. Install with 'pip install uvicorn[standard]'")
             os.environ.setdefault("MEMORY_DAEMON_CONFIG", os.path.abspath("."))
             info(f"[CLI] Starting server on {args.host}:{args.port}", category="cli")
             uvicorn.run("app:app", host=args.host, port=args.port, reload=args.reload)
 
         elif args.command == "benchmark":
             if not HAS_BENCHMARK:
-                print("Error: benchmark module not available.")
-                return
+                return _fail("benchmark module not available.")
             runner = BenchmarkRunner()
             outfile = runner.run(limit=args.limit)
             print(f"Benchmark results written to: {outfile}")
@@ -562,8 +583,7 @@ def main():
             with open(args.file, "r", encoding="utf8") as f:
                 data = json.load(f)
             if not isinstance(data, list):
-                print("Error: import file must contain a list of memory objects.")
-                return
+                return _fail("import file must contain a list of memory objects.")
             texts = [
                 item.get("text") or item.get("normalized_text", "")
                 for item in data
@@ -580,8 +600,7 @@ def main():
         # ---- Signals ----
         elif args.command == "signals":
             if not HAS_SIGNAL_REGISTRY:
-                print("Error: Signal registry not available.")
-                return
+                return _fail("Signal registry not available.")
 
             registry = get_registry()
             router = SignalRouter(registry)
@@ -593,8 +612,10 @@ def main():
 
             elif args.toggle:
                 if args.enable and args.disable:
-                    print("Error: Cannot use both --enable and --disable")
-                    return
+                    return _fail("Cannot use both --enable and --disable", 2)
+                known = getattr(registry, 'get_all', lambda: None)()
+                if known and args.toggle not in known:
+                    return _fail(f"Unknown signal '{args.toggle}'. See: memory signals --list")
                 if args.enable:
                     registry.enable(args.toggle)
                     print(f"Enabled signal: {args.toggle}")
@@ -610,6 +631,7 @@ def main():
                         registry.enable(args.toggle)
                         print(f"Enabled signal: {args.toggle}")
                 router.clear_cache()
+                print("Note: signal toggles last for this command only; use --export to save a registry file.")
 
             elif args.export:
                 registry.save(args.export)
@@ -633,8 +655,7 @@ def main():
         
         elif args.command == "query-history":
             if not HAS_QUERY_HISTORY:
-                print("Error: Query history module not available.")
-                return
+                return _fail("Query history module not available.")
 
             history = QueryHistory()
 
@@ -673,22 +694,27 @@ def main():
                     settings.AUTO_STORE_THRESHOLD = args.threshold
                     print(f"Auto-store threshold set to {args.threshold}")
                 else:
-                    print("Error: Threshold must be between 0.0 and 1.0")
+                    return _fail("Threshold must be between 0.0 and 1.0", 2)
 
             if args.max is not None:
                 if args.max > 0:
                     settings.AUTO_STORE_MAX_PER_SESSION = args.max
                     print(f"Auto-store max per session set to {args.max}")
                 else:
-                    print("Error: Max must be > 0")
+                    return _fail("Max must be > 0", 2)
 
             if args.types is not None:
                 types = [t.strip() for t in args.types.split(',')]
                 settings.AUTO_STORE_TYPES = types
                 print(f"Auto-store types set to: {', '.join(types)}")
 
+            print("Note: not saved. These apply to this command only; set AUTO_STORE_* in config.toml to keep them.")
+
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
+        return 130
+    except (OSError, ValueError) as exc:       # missing or unreadable input file, malformed JSON
+        return _fail(str(exc))
         sys.exit(1)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -699,4 +725,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -5,8 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Memoria Hub</title>
 <style>
-:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232d;--line:#2b3440;--text:#e6edf3;--dim:#8b98a8;--accent:#4f9dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--violet:#a371f7;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media (prefers-color-scheme:light){:root{--bg:#f6f8fa;--panel:#fff;--panel2:#f0f3f6;--line:#d0d7de;--text:#1f2328;--dim:#59636e;--accent:#0969da;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--violet:#8250df}}
+:root{--bg:#000;--panel:#0b0b0b;--panel2:#141414;--line:#4a2a0a;--text:#f5f5f5;--dim:#a8a29e;--accent:#ff8c1a;--ok:#39d98a;--warn:#d99a00;--bad:#e5484d;--violet:#ffb366;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=matrix]{--bg:#000;--panel:#0b0b0b;--panel2:#141414;--line:#4a2a0a;--text:#39ff6a;--dim:#22a84a;--accent:#ff8c1a;--ok:#39d98a;--warn:#d99a00;--bad:#e5484d;--violet:#ffb366;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{--bg:#fff;--panel:#fff7ee;--panel2:#ffedd8;--line:#f3b26b;--text:#111;--dim:#5c544d;--accent:#c2560a;--ok:#0b7a34;--warn:#d99a00;--bad:#e5484d;--violet:#9a4a0a;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light-green]{--bg:#fff;--panel:#fff7ee;--panel2:#ffedd8;--line:#f3b26b;--text:#0b6b2b;--dim:#3f7a52;--accent:#c2560a;--ok:#0b7a34;--warn:#d99a00;--bad:#e5484d;--violet:#9a4a0a;--mono:ui-monospace,Menlo,Consolas,monospace}
+h1,h2{color:var(--accent);text-transform:uppercase;letter-spacing:.08em}.card{border-color:var(--line)}button:hover{box-shadow:0 0 8px var(--accent)}
+#theme{position:fixed;right:10px;bottom:10px;z-index:50;background:var(--panel);color:var(--text);border:1px solid var(--accent);padding:4px}
 *{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 button,input,select,textarea{font:inherit;color:inherit}
 a{color:var(--accent)}
@@ -60,6 +64,7 @@ pre,code,.mono{font-family:var(--mono);font-size:12px}pre{background:var(--bg);b
   <nav id="nav"></nav>
   <main id="main"></main>
 </div>
+<select id="theme" aria-label="Theme"><option value="cyber">Black / white text</option><option value="matrix">Black / green text</option><option value="light">White / black text</option><option value="light-green">White / green text</option></select>
 <script>
 "use strict";
 /* ============================== helpers ============================== */
@@ -92,16 +97,30 @@ const COLORS = ["#4f9dff","#3fb950","#d29922","#f85149","#a371f7","#39c5cf","#ff
 let toastTimer = null;
 function toast(msg, bad) { const old = $(".toast"); if (old) old.remove(); const t = h("div", { class: "toast" + (bad ? " bad" : "") }, msg); document.body.appendChild(t); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.remove(), bad ? 7000 : 3200); }
 
-const TOKEN = (() => { try { const u = new URL(location.href); const t = u.searchParams.get("token"); if (t) sessionStorage.setItem("hubtoken", t); return sessionStorage.getItem("hubtoken") || ""; } catch (e) { return ""; } })();
+// The token is typed in and kept for this tab only. It is never read from or put into the URL.
+let TOKEN = (() => { try { return sessionStorage.getItem("hubtoken") || ""; } catch (e) { return ""; } })();
+let asked = false;
+function askToken() {
+  if (asked) return false;
+  asked = true;
+  const t = window.prompt("Hub token (--token / MEMORIA_HUB_TOKEN):", "");
+  if (!t) return false;
+  TOKEN = t.trim();
+  try { sessionStorage.setItem("hubtoken", TOKEN); } catch (e) { /* ignore */ }
+  location.reload();
+  return true;
+}
 async function api(path, opts) {
   opts = opts || {};
   const headers = { "X-Hub-Request": "1" };
   if (TOKEN) headers["X-Hub-Token"] = TOKEN;
   let body;
+  if (S.tenant && opts.body && /^\/api\/(preview|export|jobs$|shards\/(status|cleanup|clamp|consolidate))/.test(path)) opts = { ...opts, body: { ...opts.body, tenant: S.tenant } };
   if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opts.body); }
   const res = await fetch(path, { method: opts.method || "GET", headers, body });
   let data = null;
   try { data = await res.json(); } catch (e) { /* non-json */ }
+  if (res.status === 401) { try { sessionStorage.removeItem("hubtoken"); } catch (e) { /* ignore */ } askToken(); }
   if (!res.ok) { const err = new Error((data && data.error) || res.statusText); err.data = data; err.status = res.status; throw err; }
   return data;
 }
@@ -114,6 +133,7 @@ const store = {
 const S = {
   meta: null, adapters: [], byId: {}, profiles: [], activeProfiles: [], schema: null, system: null,
   view: "dashboard",
+  tenant: store.get("tenant", ""), tenants: [], newKey: null,
   run: { adapter: null, values: {}, profiles: null, overrides: store.get("overrides", {}), plan: null, detect: null, showAdvanced: false, presets: [], tab: "form" },
   jobs: [], jobSel: null, jobData: null, logNext: 0, logLines: [], logFilter: "",
   results: [], resSel: null, resData: null, resCompare: [], resCmp: null,
@@ -122,23 +142,75 @@ const S = {
   dist: { url: store.get("dist.url", "http://127.0.0.1:5200"), token: "", data: null, error: null },
   timer: null,
 };
-const VIEWS = [["dashboard", "Dashboard"], ["run", "Run"], ["jobs", "Jobs"], ["results", "Results"], ["settings", "Settings"], ["profiles", "Profiles"], ["resources", "Resources"], ["distributed", "Distributed"], ["system", "System"], ["help", "Help"]];
+const VIEWS = [["dashboard", "Dashboard"], ["run", "Run"], ["jobs", "Jobs"], ["results", "Results"], ["settings", "Settings"], ["profiles", "Profiles"], ["resources", "Resources"], ["shards", "Shards"], ["distributed", "Distributed"], ["tenants", "Tenants"], ["system", "System"], ["help", "Help"]];
 
 /* ============================== nav / routing ============================== */
 function renderNav() {
   const nav = clear($("#nav"));
   nav.appendChild(h("h1", null, "Memoria Hub", h("small", null, "ingest · benchmark · diagnose")));
   const active = S.jobs.filter(j => ["running", "starting", "cancelling"].includes(j.status)).length;
+  if (S.tenant) nav.appendChild(h("button", { id: "tenantbadge", class: "on", title: "Run and Shards act on this tenant. Click to change.", onclick: () => go("tenants") }, "Tenant: " + S.tenant));
   for (const [id, label] of VIEWS) {
     nav.appendChild(h("button", { class: S.view === id ? "on" : "", onclick: () => go(id) }, label,
       id === "jobs" && active ? h("span", { class: "badge" }, active) : null));
   }
 }
-function go(view) { S.view = view; location.hash = view; renderNav(); render(); }
+function go(view) { S.view = view; location.hash = view; renderNav(); render(); if (view === "tenants") loadTenants().then(() => { if (S.view === "tenants") render(); }); }
 function render() {
   const main = clear($("#main"));
-  const fn = { dashboard: viewDashboard, run: viewRun, jobs: viewJobs, results: viewResults, settings: viewSettings, profiles: viewProfiles, resources: viewResources, distributed: viewDistributed, system: viewSystem, help: viewHelp }[S.view];
+  const fn = { dashboard: viewDashboard, run: viewRun, jobs: viewJobs, results: viewResults, settings: viewSettings, profiles: viewProfiles, resources: viewResources, shards: viewShards, distributed: viewDistributed, tenants: viewTenants, system: viewSystem, help: viewHelp }[S.view];
   fn(main);
+}
+
+/* ============================== tenants ============================== */
+function setTenant(name) { S.tenant = name; store.set("tenant", name); S.run.plan = null; SH.token = null; SH.status = null; SH.out = ""; renderNav(); render(); }
+async function loadTenants() {
+  S.tenants = (await api("/api/tenants")).tenants;
+  if (S.tenant && !S.tenants.some(t => t.name === S.tenant)) setTenant("");
+}
+async function tenantAction(path, body) {
+  try {
+    const r = await api("/api/tenants" + path, { method: "POST", body: body || {} });
+    S.tenants = r.tenants; if (r.api_key) S.newKey = { name: body.name, key: r.api_key };
+    if (S.tenant && !S.tenants.some(x => x.name === S.tenant)) setTenant("");
+    else if (S.view === "tenants") render();
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
+}
+function viewTenants(main) {
+  main.appendChild(h("h2", null, "Tenants"));
+  main.appendChild(h("p", { class: "sub" }, "Each tenant has its own database, indexes and GUI. The embedding model and distributed workers are shared. Choose “Use” to make Run and Shards act on a tenant."));
+  const name = h("input", { id: "tname", type: "text", placeholder: "name (a-z 0-9 _ -)" });
+  const port = h("input", { id: "tport", type: "number", placeholder: "GUI port (automatic)" });
+  const key = h("input", { id: "tkey", type: "checkbox" });
+  main.appendChild(h("div", { class: "card" }, h("div", { class: "row" }, name, port,
+    h("label", null, key, " require an API key"),
+    h("button", { class: "btn pri", id: "tcreate", onclick: () => tenantAction("", { name: name.value.trim(), gui_port: Number(port.value) || null, require_key: key.checked }) }, "Create tenant"))));
+  if (S.newKey) main.appendChild(h("div", { class: "card", id: "tnewkey" }, "API key for " + S.newKey.name + " (shown once; enter it in that GUI): ",
+    h("code", null, S.newKey.key), " ", h("button", { class: "btn sm", onclick: () => { S.newKey = null; render(); } }, "Dismiss")));
+  main.appendChild(h("div", { class: "row" },
+    h("button", { class: "btn sm", id: "tnone", onclick: () => setTenant("") }, "Use no tenant (default store)"),
+    h("button", { class: "btn sm", id: "trefresh", onclick: () => loadTenants().then(render) }, "Refresh")));
+  if (!S.tenants.length) { main.appendChild(h("p", null, "No tenants yet.")); return; }
+  for (const t of S.tenants) {
+    const running = t.status === "running" || t.status === "starting";
+    main.appendChild(h("div", { class: "card", "data-tenant": t.name },
+      h("div", { class: "row" }, h("b", null, t.name), h("span", null, t.status), h("span", null, t.has_api_key ? "API key required" : "no key"),
+        t.status === "running" ? h("a", { href: t.url, target: "_blank", rel: "noopener" }, "Open GUI " + t.url) : h("span", null, t.url)),
+      h("div", { class: "sub" }, t.folder),
+      h("div", { class: "row" },
+        h("button", { class: "btn sm" + (S.tenant === t.name ? " pri" : ""), "data-act": "use", onclick: () => setTenant(t.name) }, S.tenant === t.name ? "In use" : "Use"),
+        running ? h("button", { class: "btn sm", "data-act": "stop", onclick: () => tenantAction("/" + t.name + "/stop") }, "Stop GUI")
+          : h("button", { class: "btn sm", "data-act": "start", onclick: async () => {
+              if (!await tenantAction("/" + t.name + "/start")) return;
+              for (let i = 0; i < 60 && S.tenants.some(x => x.name === t.name && x.status === "starting"); i++) await new Promise(r => setTimeout(r, 1000)).then(loadTenants);
+              if (S.view === "tenants") render();
+            } }, "Start GUI"),
+        h("button", { class: "btn sm bad", "data-act": "delete", onclick: () => {
+          const typed = prompt("This deletes tenant " + t.name + " and ALL of its data.\nType the name to confirm:");
+          if (typed !== null) tenantAction("/" + t.name + "/delete", { confirm: typed });
+        } }, "Delete"))));
+  }
 }
 
 /* ============================== shared widgets ============================== */
@@ -323,6 +395,10 @@ function settingsPanel() {
       h("input", { type: "checkbox", checked: S.run.profiles.includes(p.name), onchange: e => { const s = new Set(S.run.profiles); e.target.checked ? s.add(p.name) : s.delete(p.name); S.run.profiles = S.profiles.map(x => x.name).filter(n => s.has(n)); schedulePreview(); } }),
       h("span", null, p.name), h("span", { class: "lbl" }, p.description.slice(0, 70)))))));
   const ov = S.run.overrides, keys = Object.keys(ov);
+  const SKIP = "SKIP_INDEX_INTEGRITY_CHECK";
+  wrap.appendChild(h("label", { class: "row" },
+    h("input", { type: "checkbox", checked: String(ov[SKIP]) === "true", onchange: e => { e.target.checked ? ov[SKIP] = "true" : delete ov[SKIP]; store.set("overrides", ov); schedulePreview(); render(); } }),
+    h("span", null, "Skip index integrity check (old indexes) for this run")));
   const adder = h("select", { onchange: e => { if (e.target.value) { ov[e.target.value] = defaultFor(e.target.value); store.set("overrides", ov); schedulePreview(); render(); } } },
     [h("option", { value: "" }, "+ override a setting…")].concat(((S.schema && S.schema.fields) || []).filter(f => !(f.name in ov)).map(f => h("option", { value: f.name }, f.name))));
   wrap.appendChild(h("div", { class: "field" }, h("label", null, `Overrides for this run (${keys.length}) → MEMORY_<NAME>`), adder));
@@ -413,14 +489,16 @@ async function loadJob() {
     S.jobData = await api("/api/jobs/" + S.jobSel);
     const lg = await api(`/api/jobs/${S.jobSel}/log?since=${S.logNext}`);
     if (lg.next < S.logNext) { S.logLines = []; }
-    S.logLines = S.logLines.concat(lg.lines).slice(-4000); S.logNext = lg.next;
+    const reading = logPosition($("#log")) !== null;
+    S.logLines = S.logLines.concat(lg.lines).slice(reading ? -20000 : -4000); S.logNext = lg.next;
     renderJobDetail();
   } catch (e) { /* job vanished */ }
 }
 function renderJobDetail() {
   const box = $("#jobdetail"); if (!box || !S.jobData) return;
   const d = S.jobData, j = d.job, s = d.state || {};
-  const prevLog = $("#log"); const stick = !prevLog || (prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 30);
+  const prevLog = $("#log"), hold = logPosition(prevLog);
+  const search = $("#logsearch"), caret = search && document.activeElement === search ? [search.selectionStart, search.selectionEnd] : null;
   clear(box);
   const running = ["running", "starting", "cancelling"].includes(j.status);
   box.appendChild(h("div", { class: "card" },
@@ -430,7 +508,7 @@ function renderJobDetail() {
       h("span", null, s.committed != null ? `${fmtInt(s.committed)}${s.total ? " / " + fmtInt(s.total) : ""}` : (s.done != null ? `${s.done}/${s.total}` : "")), s.pct != null ? h("b", null, fmtNum(s.pct, 2) + "%") : null,
       s.eta ? h("span", { class: "lbl" }, "ETA " + s.eta) : null, h("span", { class: "sp" }),
       running ? h("button", { class: "btn bad sm", onclick: async () => { try { await api(`/api/jobs/${j.id}/cancel`, { method: "POST", body: {} }); toast("Cancel requested (Ctrl-C sent)"); } catch (e) { toast(e.message, true); } } }, "Cancel") : null,
-      !running ? h("button", { class: "btn sm", onclick: () => { S.run.adapter = j.adapter; S.run.values = Object.assign({}, j.values); S.run.profiles = j.profiles === undefined ? null : j.profiles; S.run.overrides = Object.assign({}, j.overrides || {}); schedulePreview(); go("run"); } }, "Re-run…") : null,
+      !running ? h("button", { class: "btn sm", onclick: () => { setTenant((j.env || {}).MEMORIA_TENANT || ""); S.run.adapter = j.adapter; S.run.values = Object.assign({}, j.values); S.run.profiles = j.profiles === undefined ? null : j.profiles; S.run.overrides = Object.assign({}, j.overrides || {}); schedulePreview(); go("run"); } }, "Re-run…") : null,
       !running ? h("button", { class: "btn bad sm", onclick: async () => { if (!confirm("Delete this job and its log?")) return; try { await api("/api/jobs/" + j.id, { method: "DELETE", body: {} }); S.jobSel = null; await refreshJobs(); render(); } catch (e) { toast(e.message, true); } } }, "Delete") : null)));
   if (s.committed != null || s.rate || s.compute_rate != null) {
     const kp = h("div", { class: "grid g4", style: { marginTop: "10px" } },
@@ -451,16 +529,22 @@ function renderJobDetail() {
   if (d.metrics && Object.keys(d.metrics).length) box.appendChild(h("div", { class: "card", style: { marginTop: "10px" } }, h("div", { class: "lbl" }, "Metrics seen in output"), h("div", { class: "row" }, Object.entries(d.metrics).map(([k, v]) => h("span", { class: "pill ok" }, `${k} ${v}`)))));
   box.appendChild(h("h3", null, "Command"));
   box.appendChild(h("pre", null, j.command.join(" ") + (Object.keys(j.env || {}).length ? "\n# env: " + Object.entries(j.env).map(([k, v]) => `${k}=${v}`).join(" ") : "")));
-  box.appendChild(h("div", { class: "row" }, h("h3", { style: { margin: "14px 0 6px" } }, "Log"), h("span", { class: "sp" }), h("input", { type: "text", placeholder: "search log…", style: { maxWidth: "220px" }, value: S.logFilter, oninput: e => { S.logFilter = e.target.value; renderLogOnly(); } })));
+  box.appendChild(h("div", { class: "row" }, h("h3", { style: { margin: "14px 0 6px" } }, "Log"), h("span", { class: "sp" }), h("input", { id: "logsearch", type: "text", placeholder: "search log…", style: { maxWidth: "220px" }, value: S.logFilter, oninput: e => { S.logFilter = e.target.value; renderLogOnly(); } }),
+    h("button", { class: "btn sm", id: "logfollow", onclick: () => { const el = $("#log"); el.scrollTop = el.scrollHeight; } }, "Jump to latest")));
   box.appendChild(h("pre", { id: "log" }));
-  renderLogOnly(stick);
+  renderLogOnly(hold);
+  if (caret) { const s2 = $("#logsearch"); s2.focus(); s2.setSelectionRange(caret[0], caret[1]); }
 }
-function renderLogOnly(stick) {
+const atBottom = el => el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+/* null = follow the newest output; a number = the reader scrolled up, keep them there */
+function logPosition(el) { return !el || atBottom(el) ? null : el.scrollTop; }
+function renderLogOnly(hold) {
   const el = $("#log"); if (!el) return;
+  if (hold === undefined) hold = logPosition(el);
   const f = S.logFilter.toLowerCase();
   const lines = f ? S.logLines.filter(l => l.toLowerCase().includes(f)) : S.logLines;
   el.textContent = lines.join("\n");
-  if (stick !== false) el.scrollTop = el.scrollHeight;
+  el.scrollTop = hold === null ? el.scrollHeight : hold;
 }
 
 /* ============================== Results ============================== */
@@ -470,16 +554,40 @@ async function compareResults() {
   if (S.resCompare.length !== 2) return toast("Tick exactly two result files to compare", true);
   try { S.resCmp = await api(`/api/results/compare?a=${encodeURIComponent(S.resCompare[0])}&b=${encodeURIComponent(S.resCompare[1])}`); S.resData = null; render(); } catch (e) { toast(e.message, true); }
 }
+function pickResult(onpick, title) { openBrowser({ mode: "file", title: title || "Select a result file", onpick }); }
+function addResult(p) { S.resExtra = [p].concat((S.resExtra || []).filter(x => x !== p)); openResult(p); }
+async function analyze(path) {
+  S.analysis = S.analysis || {};
+  const show = (status, log) => {
+    S.analysis[path] = { status, log };
+    if (S.view !== "results") return;
+    const hold = logPosition($("#anlog")); render();
+    const el = $("#anlog"); if (el) el.scrollTop = hold === null ? el.scrollHeight : hold;
+  };
+  try {
+    const started = await api("/api/jobs", { method: "POST", body: { adapter: "analyzer", values: { results: path } } });
+    const id = (started.job || started).id;
+    for (;;) {
+      await new Promise(r => setTimeout(r, 1000));
+      const info = await api("/api/jobs/" + id), log = await api("/api/jobs/" + id + "/log");
+      const status = (info.job || info).status;
+      show(status, log.text ?? log.log ?? (log.lines || []).join("\n"));
+      if (!["running", "queued", "starting"].includes(status)) break;
+    }
+  } catch (e) { show("failed", e.message); }
+}
 function viewResults(main) {
   main.appendChild(h("h2", null, "Results"));
   main.appendChild(h("p", { class: "sub" }, "Per-question-type recall, which retriever placed the top hit, per-source timing, ranked-retrieval per-query tables — and a regression check between any two runs."));
   const list = h("div", { class: "grid", style: { alignContent: "start" } });
   list.appendChild(h("div", { class: "row" }, h("button", { class: "btn sm", onclick: loadResults }, "↻ Refresh"), h("button", { class: "btn sm pri", onclick: compareResults }, "Compare ticked"),
-    h("button", { class: "btn sm", onclick: () => { const p = prompt("Open a result file by path:"); if (p) openResult(p); } }, "Open path…")));
+    h("button", { class: "btn sm", onclick: () => pickResult(addResult) }, "Browse…"),
+    h("button", { class: "btn sm", onclick: () => pickResult(a => pickResult(b => { addResult(a); addResult(b); S.resCompare = [a, b]; compareResults(); }, "Pick run B"), "Pick run A") }, "Compare two files…")));
   if (!S.results.length) list.appendChild(h("div", { class: "card empty" }, "No result files found. Run a benchmark, or open a file by path."));
-  for (const r of S.results.slice(0, 80)) list.appendChild(h("div", { class: "card click" + (S.resSel === r.path ? " sel" : "") },
+  const extra = (S.resExtra || []).filter(p => !S.results.some(r => r.path === p)).map(p => ({ path: p, name: p.split("/").pop() }));
+  for (const r of extra.concat(S.results.slice(0, 80))) list.appendChild(h("div", { class: "card click" + (S.resSel === r.path ? " sel" : "") },
     h("div", { class: "row" }, h("input", { type: "checkbox", checked: S.resCompare.includes(r.path), onclick: e => e.stopPropagation(), onchange: e => { const s = new Set(S.resCompare); e.target.checked ? s.add(r.path) : s.delete(r.path); S.resCompare = Array.from(s).slice(-2); render(); } }),
-      h("b", { onclick: () => openResult(r.path), style: { cursor: "pointer", wordBreak: "break-all" } }, r.name)), h("div", { class: "lbl" }, fmtTime(r.mtime) + " · " + fmtBytes(r.size))));
+      h("b", { onclick: () => openResult(r.path), style: { cursor: "pointer", wordBreak: "break-all" } }, r.name)), h("div", { class: "lbl" }, r.mtime ? fmtTime(r.mtime) + " · " + fmtBytes(r.size) : r.path)));
   const detail = h("div");
   main.appendChild(h("div", { style: { display: "grid", gridTemplateColumns: "320px minmax(0,1fr)", gap: "14px" } }, list, detail));
   if (S.resCmp) {
@@ -488,7 +596,9 @@ function viewResults(main) {
     detail.appendChild(h("div", { style: { marginTop: "10px" } }, sortableTable(["metric", "A", "B", "delta", "pct %"], c.rows.map(r => [r.metric, r.a, r.b, r.delta, r.pct]), { rowClass: r => (r[3] !== null && r[3] < 0) ? "hl" : "" })));
   } else if (S.resData) {
     const d = S.resData;
-    detail.appendChild(h("div", { class: "card" }, h("b", null, d.name), " ", h("span", { class: "pill vio" }, d.kind), h("div", { class: "lbl" }, fmtBytes(d.size) + " · " + fmtTime(d.mtime))));
+    detail.appendChild(h("div", { class: "card" }, h("b", null, d.name), " ", h("span", { class: "pill vio" }, d.kind), " ", h("button", { class: "btn sm pri", onclick: () => analyze(S.resSel) }, "Run analyzer"), h("div", { class: "lbl" }, fmtBytes(d.size) + " · " + fmtTime(d.mtime))));
+    const run = (S.analysis || {})[S.resSel];
+    if (run) detail.appendChild(h("div", null, h("h3", null, "Analyzer output (" + run.status + ")"), h("pre", { id: "anlog", style: { maxHeight: "420px", overflow: "auto" } }, run.log || "…")));
     const hl = Object.entries(d.headline || {});
     if (hl.length) detail.appendChild(h("div", { class: "grid g4", style: { marginTop: "10px" } }, hl.slice(0, 16).map(([k, v]) => kpi(k, typeof v === "number" ? (Number.isInteger(v) ? fmtInt(v) : fmtNum(v, 3)) : String(v)))));
     for (const t of d.tables || []) { detail.appendChild(h("h3", null, t.title + (t.truncated ? ` (first ${t.rows.length} of ${t.total_rows})` : ""))); detail.appendChild(sortableTable(t.columns, t.rows)); }
@@ -601,6 +711,64 @@ function viewHelp(main) {
 }
 
 
+/* ============================== Shards (consolidation, cleanup, clamp, mmap) ============================== */
+const SH = { form: { source: "", dataset: "", cache_dir: "", store: "" }, settings: null, edits: {}, status: null, out: "", token: null, sources: false, log: null, clamp: "" };
+function shardBody(extra) { return { method: "POST", body: Object.assign({}, SH.form, extra || {}) }; }
+async function shardDo(fn) { try { await fn(); } catch (e) { toast(e.message, true); } if (S.view === "shards") render(); }
+async function shardSettings() { SH.settings = (await api("/api/shards/settings")).settings; SH.edits = {}; }
+async function shardStatus() {
+  const r = await api("/api/shards/status", shardBody());
+  SH.status = r.status || null; if (!r.status) SH.out = r.output;
+  if (SH.log) SH.out = (await api("/api/shards/log", { method: "POST", body: { name: SH.log } })).output;
+}
+async function shardCleanup(confirm) {
+  const r = await api("/api/shards/cleanup", shardBody({ include_sources: SH.sources, confirm: confirm }));
+  SH.out = r.output; SH.token = confirm ? null : r.token;
+  if (confirm) await shardStatus();
+}
+function viewShards(main) {
+  main.appendChild(h("h2", null, "Shards"));
+  main.appendChild(h("p", { class: "sub" }, "Consolidation, cleanup, memory clamp and mmap. Building a consolidated index never deletes shard data."));
+  const field = (key, label) => h("div", { class: "field" }, h("label", null, label), h("input", { type: "text", value: SH.form[key], oninput: e => { SH.form[key] = e.target.value; SH.token = null; SH.status = null; SH.log = null; } }));
+  main.appendChild(h("div", { class: "card" },
+    h("div", { class: "grid g4" }, field("source", "Source path of an ingested dataset"), field("dataset", "Dataset name (if set at ingest)"), field("cache_dir", "Cache dir (if set at ingest)"), field("store", "Store (main if used at ingest)")),
+    h("div", { class: "row" }, h("button", { class: "btn pri", onclick: () => shardDo(shardStatus) }, "Show / refresh status"))));
+  if (SH.status) {
+    const s = SH.status, m = s.last_memory_report || {};
+    const rows = Object.entries(s).filter(([k]) => k !== "last_memory_report").concat(Object.entries(m).map(([k, v]) => ["last run: " + k, k === "load_modes" ? JSON.stringify(v) : v]));
+    main.appendChild(sortableTable(["status", "value"], rows.map(([k, v]) => [k.replace(/_/g, " "), String(v)]), { filter: false }));
+    main.appendChild(h("div", { class: "card", style: { marginTop: "10px" } },
+      h("div", { class: "row" },
+        h("button", { class: "btn", onclick: () => shardDo(async () => { SH.log = (await api("/api/shards/consolidate", shardBody())).log; toast("Consolidation started"); await shardStatus(); }) }, "Consolidate now"),
+        h("label", null, h("input", { type: "checkbox", checked: SH.sources ? "checked" : null, onchange: e => { SH.sources = e.target.checked; SH.token = null; render(); } }), " include Flat originals"),
+        h("button", { class: "btn", onclick: () => shardDo(() => shardCleanup(null)) }, "Preview cleanup"),
+        SH.token ? h("button", { class: "btn", onclick: () => { if (window.confirm("Permanently delete exactly the files in this preview?")) shardDo(() => shardCleanup(SH.token)); } }, "Delete previewed files") : null),
+      h("div", { class: "row" },
+        h("input", { type: "number", min: "1", placeholder: "clamp MiB", value: SH.clamp, oninput: e => { SH.clamp = e.target.value; } }),
+        h("button", { class: "btn", onclick: () => shardDo(async () => { if (!SH.clamp) return; SH.out = (await api("/api/shards/clamp", shardBody({ set: +SH.clamp }))).output; await shardStatus(); }) }, "Set clamp for this dataset"),
+        h("button", { class: "btn", onclick: () => shardDo(async () => { SH.out = (await api("/api/shards/clamp", shardBody({ clear: true }))).output; await shardStatus(); }) }, "Use the saved setting"),
+        h("span", { class: "lbl" }, "A running job applies a new dataset clamp at its next batch."))));
+  }
+  if (SH.out) main.appendChild(h("pre", null, SH.out));
+  main.appendChild(h("h3", null, "Saved settings"));
+  const box = h("div", { class: "card" });
+  main.appendChild(box);
+  if (!SH.settings) { box.appendChild(h("div", { class: "empty" }, "Loading…")); shardDo(shardSettings); return; }
+  for (const s of SH.settings) {
+    const current = s.name in SH.edits ? SH.edits[s.name] : s.saved;
+    const input = s.kind === "bool"
+      ? h("input", { type: "checkbox", checked: current ? "checked" : null, onchange: e => { SH.edits[s.name] = e.target.checked; } })
+      : h("input", { type: "number", min: "0", value: current, oninput: e => { SH.edits[s.name] = e.target.value; } });
+    box.appendChild(h("div", { class: "row" }, h("label", null, s.name), input,
+      s.overridden ? h("span", { class: "pill warn" }, "overridden by a profile or environment: " + s.value) : null));
+  }
+  box.appendChild(h("div", { class: "row", style: { marginTop: "8px" } }, h("button", { class: "btn pri", onclick: () => shardDo(async () => {
+    if (SH.edits.SHARD_DELETION_ENABLED === true && !window.confirm("Allow shard data to be deleted?")) return;
+    const r = await api("/api/shards/settings", { method: "POST", body: { values: SH.edits } });
+    await shardSettings(); toast("Saved to " + r.path);
+  }) }, "Save"), h("span", { class: "lbl" }, "Writes only SHARD_ keys to config.toml (backup kept). Applies to runs started afterwards.")));
+}
+
 /* ============================== Resources (memory clamp + compute) ============================== */
 async function loadClamp() {
   try { S.res.clamp = await api("/api/clamp", { method: "POST", body: { profiles: S.run.profiles, overrides: S.run.overrides } }); } catch (e) { S.res.clamp = { error: e.message }; }
@@ -663,8 +831,7 @@ function viewResources(main) {
   const input = (key, label, step) => h("div", { class: "field" }, h("label", null, label), h("input", { type: "number", step: step || "any", value: f[key] ?? "", oninput: e => { f[key] = e.target.value; } }));
   main.appendChild(h("div", { class: "card" },
     h("div", { class: "row", style: { marginBottom: "8px" } }, h("span", { class: "lbl" }, "presets:"),
-      h("button", { class: "btn sm", onclick: () => { f.docs = 100000000; f.avg_words = 55; render(); } }, "Very large (100M docs)"),
-      h("button", { class: "btn sm", onclick: () => { f.docs = 8841823; f.avg_words = 56; render(); } }, "Large (8.84M docs)")),
+      h("button", { class: "btn sm", onclick: () => { f.docs = 100000000; f.avg_words = 55; render(); } }, "Very large (100M docs)")),
     h("div", { class: "grid g4" }, input("docs", "Documents"), input("avg_words", "Average words per document"), input("measured_docs_per_s", "Measured docs/sec (optional)"),
       input("padding_efficiency", "Padding efficiency 0-1 (from a run)", "0.01"), input("peak", "Machine peak GFLOP/s or GOPS (optional)")),
     h("div", { class: "row" }, h("button", { class: "btn pri", onclick: runEstimate }, "Estimate"),
@@ -682,7 +849,7 @@ async function loadDist() {
   } catch (e) { S.dist.data = null; S.dist.error = e.message; }
   if (S.view === "distributed") renderDistStatus();
 }
-function workerCommand() { return `python -m distributed worker --coordinator ${S.dist.url}${S.dist.token ? " --token " + S.dist.token : ""}`; }
+function workerCommand() { return `${S.dist.token ? 'MEMORY_DIST_TOKEN="<your DIST_TOKEN>" ' : ""}python -m distributed worker --coordinator ${S.dist.url}`; }
 function renderDistStatus() {
   const box = $("#diststatus"); if (!box) return; clear(box);
   if (S.dist.error) { box.appendChild(h("div", { class: "warnbox" }, "Not connected: " + S.dist.error + " — start an ingestion with DIST_ENABLED = true (or `hub run … --override DIST_ENABLED=true`).")); return; }
@@ -728,14 +895,16 @@ async function boot() {
       api("/api/meta"), api("/api/adapters"), api("/api/config/profiles"), api("/api/config/schema"), api("/api/system"), api("/api/presets")]);
     S.meta = meta; S.adapters = adapters.adapters; S.byId = Object.fromEntries(S.adapters.map(a => [a.id, a]));
     S.profiles = profiles.profiles; S.activeProfiles = profiles.active; S.schema = schema; S.system = system; S.run.presets = presets.presets;
-  } catch (e) { clear($("#main")).appendChild(h("div", { class: "card" }, h("b", null, "Cannot reach the hub API: "), e.message, h("div", { class: "lbl" }, "If a token is required, open the URL printed by `python -m hub serve`."))); return; }
+  } catch (e) { clear($("#main")).appendChild(h("div", { class: "card" }, h("b", null, "Cannot reach the hub API: "), e.message, h("div", { class: "lbl" }, "If a token is required, reload this page and enter it."))); return; }
   await refreshJobs(); loadResults();
-  const want = (location.hash || "").replace("#", ""); if (VIEWS.some(v => v[0] === want)) S.view = want;
+  try { await loadTenants(); } catch (e) { toast(e.message, true); }
+    const want = (location.hash || "").replace("#", ""); if (VIEWS.some(v => v[0] === want)) S.view = want;
   renderNav(); render();
   S.timer = setInterval(poll, 1500);
 }
 window.addEventListener("hashchange", () => { const want = (location.hash || "").replace("#", ""); if (VIEWS.some(v => v[0] === want) && want !== S.view) { S.view = want; renderNav(); render(); } });
 boot();
+(function(){var s=document.getElementById("theme"),t="cyber";try{t=localStorage.getItem("memoria-theme")||t}catch(e){}function set(v){document.documentElement.dataset.theme=v;s.value=v}set(t);s.onchange=function(){set(s.value);try{localStorage.setItem("memoria-theme",s.value)}catch(e){}}})();
 </script>
 </body>
 </html>

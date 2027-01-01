@@ -655,16 +655,16 @@ def count(conn):
     return cur.fetchone()[0]
 
 
-def latest(conn, limit=10):
+def latest(conn, limit=10, memory_type=None):
     """Get the latest memories."""
     cur = conn.cursor()
     cur.execute("""
         SELECT id, text, importance
         FROM memories
-        WHERE tombstone = 0
+        WHERE tombstone = 0 AND (? IS NULL OR memory_type = ?)
         ORDER BY id DESC
         LIMIT ?
-    """, (limit,))
+    """, (memory_type, memory_type, limit))
     return cur.fetchall()
 
 

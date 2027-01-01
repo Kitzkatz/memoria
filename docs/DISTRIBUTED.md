@@ -96,6 +96,9 @@ The protocol uses a shared-secret token over HTTP. The token authenticates reque
 - Use a trusted LAN, VPN, or SSH tunnel.
 - Do not expose the coordinator directly to the public internet.
 - Use a strong random token for non-loopback operation.
+- Requests carrying a browser `Origin` are refused, as are foreign `Host` names when no token is set.
+- On a non-loopback coordinator every endpoint, including `/v1/ping`, needs the token.
+- The logged worker command does not contain the token. Set it in `MEMORY_DIST_TOKEN` on each worker (`--token` still works).
 - Treat worker hosts as trusted compute participants; they receive input text and return vectors.
 - Do not send sensitive content to worker machines you do not control.
 

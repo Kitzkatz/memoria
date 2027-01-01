@@ -1280,6 +1280,8 @@ def test_gui_expected_routes():
         ("GET", "/signals"),
         ("POST", "/signals/toggle"),
         ("GET", "/history"),
+        ("GET", "/settings/integrity-check"),
+        ("POST", "/settings/integrity-check"),
         ("GET", "/settings/auto-store"),
         ("POST", "/settings/auto-store"),
         ("POST", "/settings/auto-store/toggle"),

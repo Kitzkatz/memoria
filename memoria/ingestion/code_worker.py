@@ -7,6 +7,7 @@ from tree_sitter_language_pack import get_language, get_parser
 
 from core.logger import debug
 from memory.models import MemoryRecord
+from shared.ingest_paths import is_within
 
 # Language to file extension mapping
 LANG_EXTENSIONS = {
@@ -251,6 +252,7 @@ class CodeWorker:
             return {"files_processed": 0, "symbols_ingested": 0}
 
         debug(f"[CodeWorker] Scanning {directory}...")
+        tree = os.path.realpath(directory)
 
         files_processed = 0
         total_symbols = 0
@@ -264,6 +266,12 @@ class CodeWorker:
                 filepath = os.path.join(root, file)
 
                 if self._should_ignore(filepath):
+                    continue
+
+                # A link must not pull a file from outside the requested tree into memory.
+                target = os.path.realpath(filepath)
+                if not is_within(target, tree) or not os.path.isfile(target):
+                    debug(f"[CodeWorker] Skipping {filepath} (not a regular file inside the tree)")
                     continue
 
                 lang = self._get_language_for_file(filepath)

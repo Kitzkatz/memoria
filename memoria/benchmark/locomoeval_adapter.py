@@ -32,7 +32,6 @@ The adapter does not perform ranking itself.
 import hashlib
 import json
 import pickle
-from cache.pickle_integrity import verify_pickle, write_checksum
 import shutil
 import sqlite3
 import sys
@@ -47,6 +46,7 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+from cache.pickle_integrity import verify_pickle, write_checksum
 from core.logger import debug, info
 from shared.memory_interface import MemoryInterface
 from benchmark.batch_loader import BatchLoader

@@ -12,6 +12,7 @@ Retrieval policy:
   this query's result set.
 """
 
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -323,6 +324,36 @@ def _build_retrieval_policy(submitted_sources):
 # Query entry point
 # ---------------------------------------------------------------------------
 
+def _report_retrieval_cutoff(execution, pending_sources, failed_sources, submitted_sources,
+                             deadline_ms, waited_ms):
+    """Say out loud when a query is answered without all of its retrieval sources.
+
+    Returns the same facts for the recall diagnostics; ``{}`` when nothing was lost. Printed to
+    stderr, so JSON output and the MCP stdio protocol on stdout stay clean.
+    """
+    timed_out = sorted(pending_sources) if execution.finish_reason == "deadline" else []
+    failed = sorted(failed_sources)
+    if not timed_out and not failed:
+        return {}
+    answered = sorted(set(submitted_sources) - set(timed_out) - set(failed))
+    outcome = (f"only {', '.join(answered)} answered, results may be incomplete" if answered
+               else "NO source answered, so this query has no retrieval results")
+    lines = []
+    if timed_out:
+        lines.append(
+            f"[WARN][RETRIEVAL] deadline hit after {waited_ms:.0f} ms (QUERY_RETRIEVAL_DEADLINE_MS={deadline_ms}): "
+            f"{', '.join(timed_out)} did not finish; {outcome}. "
+            f"Raise it with MEMORY_QUERY_RETRIEVAL_DEADLINE_MS or in config.toml; 0 disables the deadline.")
+    if failed:
+        errors = "; ".join(sorted({str(stats.get("error")) for stats in execution.task_stats.values()
+                                   if stats.get("error")}))
+        lines.append(f"[WARN][RETRIEVAL] {', '.join(failed)} failed; {outcome}." + (f" Error: {errors}" if errors else ""))
+    print("\n".join(lines), file=sys.stderr, flush=True)
+    cutoff = {"timed_out": timed_out, "failed": failed, "answered": answered,
+              "deadline_ms": deadline_ms, "waited_ms": round(waited_ms, 1)}
+    return cutoff
+
+
 def handle_query(system, text):
     """
     Handle a query using the V4 blackboard path or V3 fallback.
@@ -457,8 +488,14 @@ def _only_registered_workers(system, workers, memory_type_hint="general"):
     if not isinstance(handlers, dict) or not handlers:
         return list(workers)
 
-    kept = [w for w in workers if w in handlers]
-    if len(kept) != len(workers):
+    kept = []
+    for worker in workers:
+        # "fusion" is faiss+bm25 in one worker. Without BM25 it is not registered,
+        # and dropping it must not take vector search with it.
+        name = "faiss" if worker == "fusion" and worker not in handlers else worker
+        if name in handlers and name not in kept:
+            kept.append(name)
+    if any(w not in handlers for w in workers):
         dropped = tuple(w for w in workers if w not in handlers)
         if dropped not in _warned_dropped_workers:
             _warned_dropped_workers.add(dropped)
@@ -516,6 +553,7 @@ def _handle_query_blackboard(
     # Retrieval diagnostics initialized up front.
     # ------------------------------------------------------------------
 
+    retrieval_cutoff = {}
     weighted_phrases = list(weighted_phrases or [])
     execution = None
     scheduler_wait_ms = 0.0
@@ -699,10 +737,9 @@ def _handle_query_blackboard(
                         ._build_memory_record(row)
                     )
 
-                    embedding = (
-                        system.embedding_cache.get(mem_id)
-                        or system.vector_store.fetch(mem_id)
-                    )
+                    embedding = system.embedding_cache.get(mem_id)
+                    if embedding is None:  # arrays have no truth value
+                        embedding = system.vector_store.fetch(mem_id)
 
                     relevance_candidates.append(
                         CandidateRecord(
@@ -771,10 +808,9 @@ def _handle_query_blackboard(
                         ._build_memory_record(row)
                     )
 
-                    embedding = (
-                        system.embedding_cache.get(row["id"])
-                        or system.vector_store.fetch(row["id"])
-                    )
+                    embedding = system.embedding_cache.get(row["id"])
+                    if embedding is None:  # arrays have no truth value
+                        embedding = system.vector_store.fetch(row["id"])
 
                     relevance_candidates.append(
                         CandidateRecord(
@@ -1248,6 +1284,15 @@ def _handle_query_blackboard(
             f"failed={sorted(failed_sources)}"
         )
 
+        retrieval_cutoff = _report_retrieval_cutoff(
+            execution,
+            pending_sources,
+            failed_sources,
+            submitted_sources,
+            retrieval_deadline_ms,
+            scheduler_wait_ms,
+        )
+
         # --------------------------------------------------------------
         # Step 7: Consume ONLY results completed by policy termination
         # --------------------------------------------------------------
@@ -1520,10 +1565,9 @@ def _handle_query_blackboard(
                 ._build_memory_record(row)
             )
 
-            embedding = (
-                system.embedding_cache.get(mem_id)
-                or system.vector_store.fetch(mem_id)
-            )
+            embedding = system.embedding_cache.get(mem_id)
+            if embedding is None:  # arrays have no truth value
+                embedding = system.vector_store.fetch(mem_id)
 
             # Create candidate.
             candidate = CandidateRecord(
@@ -1858,6 +1902,8 @@ def _handle_query_blackboard(
         "diagnostics": {
             "candidate_count": len(candidates),
             "returned_count": len(response),
+            # Empty when every retrieval source finished.
+            "retrieval_cutoff": retrieval_cutoff,
 
             # Precise timing boundaries.
             "query_process_ms": round(

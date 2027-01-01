@@ -1,0 +1,5 @@
+include LICENSE.md README.md Security.md
+recursive-include docs *.md *.yml
+recursive-include tests *.py *.cpp
+recursive-include benchmark *.md *.json
+prune memory/models

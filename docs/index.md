@@ -1,38 +1,80 @@
 ---
-title: Memoria
+title: Home
 ---
 
-# Memoria 2.0.0
+<section class="hero" markdown="1">
 
-**Local-first, LLM-agnostic memory infrastructure** with parallel hybrid retrieval, multi-signal ranking, temporal retrieval, plugins, and an operations layer (Hub, mass ingestion, MemClamp, distributed embedding, performance instrumentation).
+# Memory infrastructure first
 
-No cloud service, API key, GPU or LLM is required. MIT licensed.
+Local-first, LLM-agnostic memory with hybrid retrieval, multi-signal ranking and a plugin architecture. No cloud, API key, GPU or LLM required.
+
+[Get started](INSTALLATION.md){: .btn} [What's new in 2.0.0](CHANGELOG_2.0.0.md){: .btn .ghost}
+
+</section>
+
+```bash
+pip install kitzkatz-memoria
+```
 
 ## Start here
 
-- [Installation and operation](INSTALLATION.md)
+<div class="grid" markdown="1">
+<div markdown="1">
+
+### Learn
+
+- [Installation](INSTALLATION.md)
 - [Architecture](ARCHITECTURE.md)
 - [Configuration](CONFIGURATION.md)
+- [Subsystems](SUBSYSTEMS.md)
 
-## Operations
+</div>
+<div markdown="1">
 
-- [Memoria Hub](HUB.md)
-- [Mass ingestion](MASS_INGEST.md)
+### Ingest
+
+- [Ingesting data](MASS_INGEST.md)
+- [Mass ingestion runbook](MASS_INGESTION_2.0.0.md)
+- [Consolidation](CONSOLIDATION_2.0.0.md)
 - [MemClamp](MEMCLAMP.md)
+
+</div>
+<div markdown="1">
+
+### Operate
+
+- [Hub](HUB.md)
+- [MCP server](MCP.md)
+- [Tenants and workers](TENANTS_AND_WORKERS_2.0.0.md)
 - [Distributed embedding](DISTRIBUTED.md)
-- [Subsystem overview](SUBSYSTEMS.md)
-- [BP128 lexical index](BP128.md) and [CPU optimization policy](CPU_OPTIMIZATION.md)
 
-## Benchmarks
+</div>
+<div markdown="1">
 
-- [Benchmark worker modes](benchmark_worker_modes.md)
-- [BP128 benchmark and measurements](BP128.md#measurements) (`python -m benchmark.bp128_bench`)
-- [CUAD adapter](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/CUAD_ADAPTER.md)
-- [Probulator](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/probulator/README.md)
-- [Obsidian adapter](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/obsidian/README.md)
+### Internals
 
-## Release notes
+- [Retrieval fusion](FUSION.md)
+- [BP128](BP128.md)
+- [CPU optimization](CPU_OPTIMIZATION.md)
+- [Worker modes](benchmark_worker_modes.md)
 
-- [2.0.0](CHANGELOG_2.0.0.md) · [1.1.3](CHANGELOG_1.1.3.md) · [1.1.2](CHANGELOG_1.1.2.md)
+</div>
+</div>
 
-Source: <https://github.com/Kitzkatz/memoria> · Package: [`kitzkatz-memoria`](https://pypi.org/project/kitzkatz-memoria/)
+## Benchmarks and adapters
+
+- [Running the benchmarks](BENCHMARKS.md)
+- [CUAD](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/CUAD_ADAPTER.md), [Probulator](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/probulator/README.md), [Obsidian](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/obsidian/README.md)
+
+## Release information
+
+- Changelogs: [2.0.0](CHANGELOG_2.0.0.md), [1.1.3](CHANGELOG_1.1.3.md), [1.1.2](CHANGELOG_1.1.2.md)
+- [Release verification](RELEASE_VERIFICATION.md) and [coverage matrix](COVERAGE_MATRIX.md)
+- [Security policy](https://github.com/Kitzkatz/memoria/blob/main/memoria/Security.md)
+
+## Contributors
+
+| Contributor | Contribution |
+|---|---|
+| [KitzKatz](https://github.com/Kitzkatz) | Creator and maintainer |
+| Mohamad Njadat | Security reports that drove the 2.0.0 server hardening |

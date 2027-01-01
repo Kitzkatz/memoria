@@ -50,6 +50,18 @@ class DistributedEmbedder:
             raise AttributeError(name)
         return getattr(self.local, name)
 
+    def wave_size(self, batch: int) -> int:
+        """Round an ingestion batch up so one wave gives every live worker its own chunk(s).
+
+        Workers never share a chunk: with four workers, chunks 1-4 go out, then 5-8. A batch
+        smaller than ``workers x chunk_size`` would leave some of them with nothing to do.
+        """
+        workers = self.coordinator.ready_workers()
+        if workers < 1:
+            return batch
+        unit = self.chunk_size * workers
+        return -(-batch // unit) * unit
+
     # ---- local worker ---------------------------------------------------------------
     def _embed_local(self, texts: Sequence[str], batch_size: Optional[int]) -> np.ndarray:
         kwargs = {"batch_size": batch_size} if batch_size else {}

@@ -48,8 +48,13 @@ def test_elementwise_is_reported_separately_and_small():
     assert 0 < MINILM_L6.elementwise(74) < 0.05 * MINILM_L6.flops(74)
 
 
-def test_repo_model_config_loads_and_matches_the_builtin_spec():
-    spec = load_spec(REPO / "memory" / "models" / "all-MiniLM-L6-v2")
+def test_model_config_loads_and_matches_the_builtin_spec(tmp_path):
+    folder = tmp_path / "all-MiniLM-L6-v2"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({
+        "num_hidden_layers": 6, "hidden_size": 384, "intermediate_size": 1536, "num_attention_heads": 12,
+        "vocab_size": 30522, "max_position_embeddings": 512}))
+    spec = load_spec(folder)
     assert (spec.layers, spec.hidden, spec.intermediate, spec.heads) == (6, 384, 1536, 12)
     assert spec.parameters == MINILM_L6.parameters and spec.name == "all-MiniLM-L6-v2"
 
@@ -227,7 +232,7 @@ def test_snapshot_formatting_and_serialisation():
 
 # ------------------------------------------------------------------ projections + probe
 
-def test_estimate_run_for_large_corpus():
+def test_estimate_run_for_a_large_corpus():
     r = estimate_run(MINILM_L6, docs=100_000_000, avg_words=55, measured_docs_per_s=127, peak_gflops=400.0)
     assert r["tokens_per_doc"] == estimate_tokens(55)
     assert r["total_pflop"] == pytest.approx(r["gflop_per_doc"] * 100_000_000 / 1e6)

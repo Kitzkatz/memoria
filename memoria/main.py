@@ -13,18 +13,17 @@ from core.logger import debug, info
 import uvicorn
 from app import app
 from _version import __version__
+from shared.net_security import require_safe_bind
 
 
 def main():
     parser = argparse.ArgumentParser(description="Memoria Server")
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind (use 0.0.0.0 to expose; set MEMORIA_API_KEY first)")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind (default: loopback). Other addresses require MEMORIA_API_KEY")
     parser.add_argument("--port", type=int, default=8000, help="Port to listen on")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload (development)")
     args = parser.parse_args()
 
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("MEMORIA_API_KEY"):
-        info("WARNING: binding to a non-loopback address with no MEMORIA_API_KEY set; "
-             "anyone who can reach this port can read and modify memories.")
+    args.host = require_safe_bind(args.host, os.environ.get("MEMORIA_API_KEY"), "MEMORIA_API_KEY")
 
     info("========================================")
     info(f"      🧠 Memoria V{__version__}")

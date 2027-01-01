@@ -19,7 +19,6 @@ import sys
 import time
 import os
 import pickle
-from cache.pickle_integrity import verify_pickle, write_checksum
 import shutil
 import re
 from collections import Counter
@@ -29,6 +28,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from cache.pickle_integrity import verify_pickle, write_checksum
 from benchmark.worker_modes import (  # noqa: E402
     EXTRA_MODE_NAMES, apply_mode, apply_worker_prerequisites,
     mode_is_sparse_only, mode_requires_bm25, mode_needs_faiss_index,

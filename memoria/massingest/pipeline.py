@@ -1,6 +1,6 @@
 """The bounded, journaled, pipelined ingestion loop.
 
-This is the architecture proven on a 100M-record ingestion, made source-agnostic.  Per batch:
+This is the architecture proven on 100M+ record ingestion, made source-agnostic.  Per batch:
 
     1. embed (main thread; length-sorted, then un-permuted back to source order)
     2. finish the *previous* batch: wait for its SQLite commit, add vectors to
@@ -79,6 +79,7 @@ class IngestConfig:
     embed_batch_size: Optional[int] = 4
     progress_every: int = 10
     limit_docs: Optional[int] = None
+    read_past_limit: bool = True      # False: never read the record after the limit (shard-limited runs)
     embed_length_sort: bool = True
     fts5_backfill_interval: int = 8
     fts5_target_docs: int = 4096
@@ -371,6 +372,12 @@ class MassIngestor:
                 "--on-duplicate skip to keep the first occurrence of each id."
             )
 
+    def _wave_size(self) -> int:
+        """``batch_size``, rounded up by a distributed embedder so no live worker sits idle."""
+        grow = getattr(self.embedder, "wave_size", None)
+        size = grow(self.cfg.batch_size) if callable(grow) else None
+        return size if isinstance(size, int) and size > self.cfg.batch_size else self.cfg.batch_size
+
     def _flush(self) -> None:
         if not self._texts:
             return
@@ -433,6 +440,14 @@ class MassIngestor:
             if vectors.shape[1] != self.backend.dimension:
                 raise RuntimeError(
                     f"Embedding dimension {vectors.shape[1]} does not match configured dimension {self.backend.dimension}"
+                )
+            finite = np.isfinite(vectors).all(axis=1)
+            if not finite.all():
+                first = int(np.flatnonzero(~finite)[0])
+                bad_id = source_ids[int(order[first]) if order is not None else first]
+                raise RuntimeError(
+                    f"Embedder returned NaN or infinite values for {int((~finite).sum())} record(s), "
+                    f"first id {bad_id!r}. Nothing from this batch was written."
                 )
             if order is not None:
                 t0 = time.perf_counter()
@@ -511,6 +526,9 @@ class MassIngestor:
             self._emit("replay_done", replay_s=self.report.replay_s, skipped=base)
 
             while True:
+                if (not cfg.read_past_limit and limit is not None
+                        and base + self._submitted + len(self._texts) >= limit):
+                    break
                 t0 = time.perf_counter()
                 try:
                     doc_id, text = next(source_iter)
@@ -537,7 +555,7 @@ class MassIngestor:
                     pending_shard = self._pending[3] if self._pending is not None else None
                     pending_count = self._pending[2] if self._pending is not None else 0
                     batch_limit = self.backend.next_batch_limit(
-                        cfg.batch_size, pending_shard_id=pending_shard, pending_count=pending_count)
+                        self._wave_size(), pending_shard_id=pending_shard, pending_count=pending_count)
                     self.timer.add("catalog", time.perf_counter() - t0)
                 if len(self._texts) >= batch_limit:
                     self._flush()

@@ -2,6 +2,8 @@
 import numpy as np
 import pytest
 
+from cache.config import settings
+
 from _massingest_helpers import (
     DIM, FakeCrud, FakeDB, FakeVectorStore, RecordingEmbedder, load_runtime, text_vector, write_tsv,
 )
@@ -391,6 +393,9 @@ def run_with_stranded_first_shard(runtime, tmp_path, monkeypatch, n=35):
 
 
 def test_a_crash_between_sealing_and_retiring_is_completed_on_resume(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SHARD_DELETION_ENABLED", True)
+    monkeypatch.setattr(settings, "SHARD_AUTO_CLEANUP", True)
+    monkeypatch.setattr(settings, "SHARD_CLEANUP_CONFIRMATION", False)
     rig = Rig(runtime, tmp_path, monkeypatch, n=35)
     original = rig.backend._retire_shard
     state = {"first": True}
@@ -413,6 +418,9 @@ def test_a_crash_between_sealing_and_retiring_is_completed_on_resume(runtime, tm
 
 
 def test_a_stranded_shard_followed_by_retired_shards_no_longer_blocks_recovery(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SHARD_DELETION_ENABLED", True)
+    monkeypatch.setattr(settings, "SHARD_AUTO_CLEANUP", True)
+    monkeypatch.setattr(settings, "SHARD_CLEANUP_CONFIRMATION", False)
     rig = run_with_stranded_first_shard(runtime, tmp_path, monkeypatch)
     assert shard_states(rig.backend)["shard_000000"] == ("sealed", False, True)
     assert shard_states(rig.backend)["shard_000001"][1] is True                       # a later shard IS retired
@@ -422,6 +430,9 @@ def test_a_stranded_shard_followed_by_retired_shards_no_longer_blocks_recovery(r
 
 
 def test_a_stranded_shard_with_a_missing_index_is_rebuilt_from_its_journal_then_retired(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SHARD_DELETION_ENABLED", True)
+    monkeypatch.setattr(settings, "SHARD_AUTO_CLEANUP", True)
+    monkeypatch.setattr(settings, "SHARD_CLEANUP_CONFIRMATION", False)
     rig = run_with_stranded_first_shard(runtime, tmp_path, monkeypatch)
     index = rig.backend.catalog._shard_path("shard_000000") / rig.backend.manager.index_filename
     if index.exists():
@@ -448,6 +459,9 @@ def test_a_sealed_shard_with_neither_marker_nor_journal_fails_loudly_and_deletes
 
 def test_recovery_that_seals_a_shard_also_retires_it(runtime, tmp_path, monkeypatch):
     """Kill after the SQLite commit but before commit_batch: reconcile seals the shard and must retire it."""
+    monkeypatch.setattr(settings, "SHARD_DELETION_ENABLED", True)
+    monkeypatch.setattr(settings, "SHARD_AUTO_CLEANUP", True)
+    monkeypatch.setattr(settings, "SHARD_CLEANUP_CONFIRMATION", False)
     rig = Rig(runtime, tmp_path, monkeypatch, n=35)
     original = rig.backend.commit_batch
     state = {"n": 0}

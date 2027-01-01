@@ -45,7 +45,6 @@ def big(tmp_path):
 def test_list_shows_every_adapter(capsys):
     code, out, _ = run(capsys, "list")
     assert code == 0 and "longmemeval" in out and "massingest" in out and "obsidian" in out
-    
     code, out, _ = run(capsys, "list", "-v")
     assert "--set source=" in out
 

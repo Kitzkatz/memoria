@@ -300,6 +300,10 @@ def backfill_fts5(conn, lock=None, batch_size: int = 5000) -> int:
             )
             inserted = int(conn.execute("SELECT changes()").fetchone()[0])
             if inserted <= 0:
+                # Even an INSERT that adds nothing opens a transaction. Left open, it makes
+                # the next ingestion batch fail (triggers keep the index current, so this
+                # is the normal path without compression).
+                conn.commit()
                 break
 
             # FTS5 rowids are the durable resume cursor. This is an indexed

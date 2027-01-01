@@ -251,8 +251,7 @@ def test_default_roots_honour_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMORIA_HUB_ROOTS", os.pathsep.join([str(tmp_path), str(tmp_path / "x")]))
     assert fsbrowse.default_roots("/repo") == [tmp_path.resolve(), (tmp_path / "x").resolve()]
     monkeypatch.delenv("MEMORIA_HUB_ROOTS")
-    roots = fsbrowse.default_roots(tmp_path)
-    assert tmp_path.resolve() in roots and Path.home().resolve() in roots
+    assert fsbrowse.default_roots(tmp_path) == [tmp_path.resolve()]      # nothing else without being asked
 
 
 def test_places_lists_repo_and_roots(tmp_path):

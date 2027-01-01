@@ -28,8 +28,8 @@ Out of scope: vulnerabilities that require an attacker to already have local fil
 
 Report vulnerabilities privately using one of the following:
 
-- **GitHub private vulnerability reporting**: open a draft security advisory via the repository's Security tab ("Report a vulnerability"). This is the preferred method.
-- **Email**: [security@REPLACE_ME.example] — if you don't have a dedicated address yet, set one up before publishing this policy, or route to a maintainer email you check regularly.
+- **GitHub private vulnerability reporting**: the repository's Security tab, "Report a vulnerability". This is the preferred method.
+- **Email**: Kitzkatz-memoria@proton.me
 
 When reporting, please include:
 
@@ -49,11 +49,29 @@ When reporting, please include:
 
 Reports in English are preferred.
 
+## Network and file access (2.0.0)
+
+These apply to the HTTP API, the GUI and the MCP HTTP transports. The Hub and the distributed coordinator are described at the end.
+
+**Binding.** Every server listens on `127.0.0.1` by default (`::1` is supported). A non-loopback bind is refused unless a token of at least 16 characters without spaces is set: `MEMORIA_API_KEY` (API, GUI, MCP; MCP also needs `--allow-remote`) or `MEMORIA_HUB_TOKEN` (Hub). The coordinator requires a non-empty `DIST_TOKEN`; use a long random one.
+
+**Authentication.** A request from or for another computer, including one relayed by a proxy, needs the token on every endpoint, sent as `X-API-Key` or `Authorization: Bearer` (Hub: `X-Hub-Token`). Only the static GUI page is public. Tokens are never accepted in URLs. On loopback the token is enforced whenever it is set, except on `/`, `/health` and the API docs pages.
+
+**Host and Origin.** `Host` must be a loopback name, the IP address the connection arrived on, or a name in `MEMORIA_ALLOWED_HOSTS`. An `Origin`, when sent, must exactly match the server's scheme, host and port. With `ENABLE_CORS`, origins listed one by one in `CORS_ORIGINS` are also accepted; `"*"` is ignored. Request bodies must be `application/json`.
+
+**File ingestion.** The GUI reads only inside the directories in `MEMORIA_INGEST_ROOTS` (absolute paths, separated by `:`, or `;` on Windows). **Nothing is allowed until it is set.** Paths are resolved before the check, and links leading out of a code folder are skipped. The Hub reads job inputs only inside its `--root` / `MEMORIA_HUB_ROOTS` folders (default: the Memoria folder only). Command line ingestion is not restricted: it runs with your own file access.
+
+**Remaining limits.**
+
+- There is no built-in TLS. Across a network, use a TLS reverse proxy, VPN or SSH tunnel.
+- A token holder is fully trusted. There are no roles, rate limits or lockout.
+- A local user who can change files inside an authorised folder could race the path check, and hard links are not detected.
+- Hub users can change settings, including data locations, and start jobs that run code from an authorised folder.
+- On loopback without a token, any local program or user account can use the API.
+- Some API and GUI error messages include internal exception text.
+
 ## Hardening Notes for Deployers
 
-If you're running Memoria's HTTP API or MCP server somewhere other than your own machine:
-
 - Do not point `PLUGIN_DIR` at a directory writable by untrusted users.
-- Do not enable `ENABLE_CORS` with `allow_origins=["*"]` in any deployment reachable from the internet.
-- Treat the SQLite database and FAISS index files as sensitive — they contain the full content of stored memories.
-- If exposing the API beyond localhost, put it behind your own authentication layer; Memoria does not currently implement request-level auth.
+- Do not expose any Memoria server directly to the public internet.
+- Treat the SQLite database and FAISS index files as sensitive: they contain the full text of stored memories.

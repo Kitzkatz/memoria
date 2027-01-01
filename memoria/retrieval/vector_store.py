@@ -4,6 +4,7 @@ import time
 import json
 import hashlib
 import tempfile
+import warnings
 from pathlib import Path
 import faiss
 import numpy as np
@@ -20,8 +21,13 @@ from retrieval.chunk_ids import (
 
 class VectorStore:
 
-    def __init__(self, dim, index_path=None):
+    def __init__(self, dim, index_path=None, autosave=True, mmap=False):
+        self._mmap = mmap
+        self.read_only = False
         self.dim = dim
+        # Dataset shards pass autosave=False: they persist explicitly (see DatasetShardBackend), because an
+        # embedding journal -- not the index file -- is what makes an interrupted batch recoverable.
+        self.autosave = bool(autosave)
         self.index_path = os.fspath(
             index_path if index_path is not None else settings.VECTOR_INDEX_PATH
         )
@@ -240,6 +246,8 @@ class VectorStore:
     def _metadata_path(filepath: str) -> str: return f"{filepath}.meta.json"
 
     def _write_index_metadata(self, filepath: str) -> None:
+        if getattr(self, "_unverified", False):
+            return          # never stamp the current model onto an index nobody checked
         path = self._metadata_path(filepath); directory = os.path.dirname(os.path.abspath(path)); os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".faiss-meta-", dir=directory)
         try:
@@ -253,6 +261,18 @@ class VectorStore:
             raise
 
     def _validate_index_metadata(self, filepath: str) -> None:
+        if settings.SKIP_INDEX_INTEGRITY_CHECK:
+            try:
+                self._unverified = False
+                self._check_index_metadata(filepath)
+            except (ValueError, OSError, TypeError) as exc:
+                self._unverified = True
+                warnings.warn(f"SKIP_INDEX_INTEGRITY_CHECK: loading {filepath} unverified ({exc})",
+                              RuntimeWarning, stacklevel=2)
+            return
+        self._check_index_metadata(filepath)
+
+    def _check_index_metadata(self, filepath: str) -> None:
         path = self._metadata_path(filepath)
         if not os.path.isfile(path): raise ValueError("FAISS index has no embedding-model metadata; rebuild required")
         with open(path, "r", encoding="utf-8") as handle: metadata = json.load(handle)
@@ -262,7 +282,9 @@ class VectorStore:
     def _load(self):
         try:
             self._validate_index_metadata(self.index_path)
-            loaded = faiss.read_index(self.index_path)
+            flag = getattr(faiss, "IO_FLAG_MMAP_IFC", None) if self._mmap else None
+            loaded = faiss.read_index(self.index_path) if flag is None else faiss.read_index(self.index_path, flag)
+            self.read_only = flag is not None
 
             if loaded.d != self.dim:
                 raise ValueError(
@@ -275,6 +297,8 @@ class VectorStore:
             debug(f"[FAISS] Loaded {self.index.ntotal} vectors from {self.index_path}")
 
         except Exception as e:
+            if settings.SKIP_INDEX_INTEGRITY_CHECK and os.path.exists(self.index_path):
+                raise           # the file cannot be used at all: say so and leave it where it is
             if os.path.exists(self.index_path):
                 backup = f"{self.index_path}.corrupt-{int(time.time())}"
                 try:
@@ -357,6 +381,18 @@ class VectorStore:
             except OSError:
                 pass
             raise
+
+    def _publish_index(self, filepath: str) -> None:
+        """Write the index and its identity sidecar so a crash cannot strand a new index without one.
+
+        The sidecar describes the model and dimension, not the contents, so on a first save it is
+        safe to publish it before the index. An existing index keeps the old order: its sidecar must
+        not change until the index it describes has actually been replaced.
+        """
+        if not os.path.exists(filepath):
+            self._write_index_metadata(filepath)
+        self._write_index(self.index, filepath)
+        self._write_index_metadata(filepath)
 
     def _persist_training_buffer(self, path: Optional[str] = None) -> bool:
         """Atomically persist vectors waiting for IVF-PQ training."""
@@ -493,6 +529,8 @@ class VectorStore:
                 )
             return
 
+        if not self.autosave:
+            return
         cfg = self._index_config()
         if cfg["bulk_ingest"]:
             return
@@ -851,6 +889,14 @@ class VectorStore:
                 ids.append(mem_id)
                 vectors.append(vector)
 
+            if missing:
+                # Skipping them would publish an index that silently no longer finds those
+                # memories. Leave the current index alone so the caller can re-embed.
+                raise RuntimeError(
+                    f"{len(missing)} of {len(memories)} memories have no cached embedding; "
+                    "index left unchanged"
+                )
+
             if needs_training:
                 target = self._train_target()
                 if len(vectors) < target:
@@ -920,6 +966,8 @@ class VectorStore:
 
     def save(self):
         with self._lock:
+            if self.read_only:
+                return True                     # mapped from an immutable retired shard: nothing to write
             if not self._is_trained():
                 cfg = self._index_config()
                 target = self._train_target()
@@ -952,8 +1000,7 @@ class VectorStore:
                     return False
 
             try:
-                self._write_index(self.index, self.index_path)
-                self._write_index_metadata(self.index_path)
+                self._publish_index(self.index_path)
                 try:
                     os.remove(self.training_path)
                 except FileNotFoundError:
@@ -1017,8 +1064,7 @@ class VectorStore:
                 return False
 
             try:
-                self._write_index(self.index, filepath)
-                self._write_index_metadata(filepath)
+                self._publish_index(filepath)
                 self.last_save_error = None
                 try:
                     os.remove(f"{filepath}.training.npz")

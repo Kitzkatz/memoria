@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
-from .coordinator import LOOPBACK, Coordinator, CoordinatorServer, generate_token
+from .coordinator import LOOPBACK, Coordinator, CoordinatorServer
 from .embedder import DistributedEmbedder
 from .protocol import PROBE_TEXTS
 
@@ -25,8 +25,9 @@ class DistributedHandle:
         return self.server.url
 
     def worker_command(self, python: str = "python3") -> str:
-        token = f" --token {self.token}" if self.token else ""
-        return f"{python} -m distributed worker --coordinator {self.url}{token}"
+        # This line is logged, so it names the variable instead of carrying the secret.
+        token = 'MEMORY_DIST_TOKEN="<your DIST_TOKEN>" ' if self.token else ""
+        return f"{token}{python} -m distributed worker --coordinator {self.url}"
 
     def status(self) -> Dict[str, Any]:
         return self.coordinator.status()
@@ -63,7 +64,11 @@ def attach_distributed(
     probe = local.embed_many_array(list(PROBE_TEXTS)) if callable(getattr(local, "embed_many_array", None)) else None
     coordinator = Coordinator(dim=None if probe is None else int(probe.shape[1]), lease_seconds=lease_seconds,
                               max_attempts=max_attempts, probe_vectors=probe, probe_cosine=probe_cosine)
-    server = CoordinatorServer(coordinator, host, port, token).start()
+    try:
+        server = CoordinatorServer(coordinator, host, port, token).start()
+    except OSError as exc:
+        raise OSError(exc.errno, f"cannot open the coordinator port {host}:{port} ({exc.strerror}). Is another ingest "
+                                 "using it? Run one at a time, or set DIST_BIND_PORT (tenants: --dist-port).") from exc
     embedder = DistributedEmbedder(local, coordinator, chunk_size=chunk_size, use_local=use_local, stall_timeout=stall_timeout)
     system.embedder = embedder
     handle = DistributedHandle(coordinator, server, embedder, system, local, token)
@@ -92,8 +97,8 @@ def maybe_attach(system: Any, settings: Any, *, log: Callable[[str], None] = pri
     host = str(getattr(settings, "DIST_BIND_HOST", "127.0.0.1"))
     if host not in LOOPBACK and token is None:
         raise ValueError(
-            "DIST_ENABLED with a non-loopback DIST_BIND_HOST requires DIST_TOKEN; "
-            f"for example DIST_TOKEN = \"{generate_token()}\" (any long random string)")
+            "DIST_ENABLED with a non-loopback DIST_BIND_HOST requires DIST_TOKEN (any long random string, "
+            "for example from python -c 'import secrets; print(secrets.token_urlsafe(32))')")
     return attach_distributed(
         system, host=host, port=int(getattr(settings, "DIST_BIND_PORT", 5200)), token=token,
         chunk_size=int(getattr(settings, "DIST_CHUNK_SIZE", 128)),

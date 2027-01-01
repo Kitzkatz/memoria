@@ -34,7 +34,7 @@ def _bulk_mode() -> bool:
     return bool(settings.BULK_INGEST)
 
 
-def handle_store(system, text, metadata=None):
+def handle_store(system, text, metadata=None, memory_type=None):
     """Store a single memory."""
     # ---- Plugin hook: pre-ingestion ----
     if system.plugin_manager:
@@ -49,6 +49,8 @@ def handle_store(system, text, metadata=None):
     t0 = time.perf_counter()
     record = system.extractor.extract(text)
     debug("extract:", time.perf_counter() - t0)
+    if memory_type:
+        record.memory_type = memory_type
 
     # Merge any provided metadata
     if metadata:
@@ -197,7 +199,7 @@ def handle_store(system, text, metadata=None):
     return mem_id
 
 
-def handle_store_many(system, texts, metadatas=None, skip_embedding_build=False):
+def handle_store_many(system, texts, metadatas=None, skip_embedding_build=False, memory_type=None):
     """
     Store multiple memories.
 
@@ -254,6 +256,8 @@ def handle_store_many(system, texts, metadatas=None, skip_embedding_build=False)
         t0 = time.perf_counter()
         record = system.extractor.extract(text)
         extract_time += time.perf_counter() - t0
+        if memory_type:
+            record.memory_type = memory_type
 
         if metadatas and i < len(metadatas) and metadatas[i]:
             record.metadata.update(metadatas[i])
@@ -342,7 +346,7 @@ def handle_store_many(system, texts, metadatas=None, skip_embedding_build=False)
 
     # ---- Rebuild Inverted Index and BM25 ----
     # In bulk mode these full rebuilds are skipped; the caller rebuilds at
-    # shard boundaries. Rebuilding per batch at 100M is O(n^2) overall.
+    # shard boundaries. Rebuilding per batch at 100M+ is O(n^2) overall.
     if bulk:
         debug("[INVERTED INDEX] skipped (bulk ingest)", category="store")
         debug("[BM25] skipped (bulk ingest)", category="store")
@@ -461,7 +465,7 @@ def handle_store_many(system, texts, metadatas=None, skip_embedding_build=False)
 
     # ---- FAISS Save (skip if embedding build is skipped or bulk mode) ----
     # In bulk mode the caller saves at shard boundaries. Saving here once per
-    # batch means ~1.4M full index serializations at 100M — O(n^2) disk.
+    # batch means ~1.4M full index serializations at 100M+ — O(n^2) disk.
     if bulk:
         debug("[FAISS SAVE] skipped (bulk ingest)", category="store")
     elif not skip_embedding_build and not system.embedder.skip:

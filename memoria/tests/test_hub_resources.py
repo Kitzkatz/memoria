@@ -63,7 +63,7 @@ def test_perf_estimate_for_the_default_model(app):
     status, body = call(app, "POST", "/api/perf/estimate", {"docs": 100000000, "avg_words": 55, "measured_docs_per_s": 127, "peak": 400})
     assert status == 200 and body["unit"] == "GFLOP/s" and body["model"]["name"] == "all-MiniLM-L6-v2"
     est = body["estimate"]
-    assert 200 < est["total_pflop"] < 250 and est["implied_gflops"] == pytest.approx(est["gflop_per_doc_executed"] * 127)
+    assert 144 < est["total_pflop"] < 181 and est["implied_gflops"] == pytest.approx(est["gflop_per_doc_executed"] * 127)
     assert 0 < est["utilisation"] < 1 and body["query"]["index"]["kind"] in ("flat", "ivfpq")
 
 

@@ -352,7 +352,7 @@ bool finalize_avx2(const uint32_t* deltas, uint64_t previous, uint64_t* d, uint6
         _mm256_storeu_si256((__m256i*)(d + i), _mm256_add_epi64(lo, base));
         _mm256_storeu_si256((__m256i*)(d + i + 4), _mm256_add_epi64(hi, base));
     }
-    const uint64_t total = (uint64_t)(uint32_t)_mm256_cvtsi256_si32(carry);
+    const uint64_t total = (uint64_t)(uint32_t)_mm_cvtsi128_si32(_mm256_castsi256_si128(carry));   // GCC < 10 lacks _mm256_cvtsi256_si32
     if (previous + total < previous) return false;
     *last = previous + total;
     return true;

@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-COMMANDS = {"ingest": "ingest", "ingest-status": "status", "ingest-verify": "verify"}
+COMMANDS = {"ingest": "ingest", "ingest-status": "status", "ingest-verify": "verify",
+            "shard-status": "shard-status", "shard-consolidate": "shard-consolidate", "shard-cleanup": "shard-cleanup",
+            "shard-clamp": "shard-clamp"}
 
 
 def build_argv(command: str, source: str, rest: Optional[Sequence[str]] = None, *, python: Optional[str] = None) -> List[str]:

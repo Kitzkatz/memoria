@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import subprocess
+import signal
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -232,6 +233,54 @@ def cmd_doctor(args, config) -> int:
     return 1 if problems else 0
 
 
+def cmd_tenant(args, config) -> int:
+    from . import tenants
+
+    store = tenants.TenantStore(args.home or hub_home(), REPO_ROOT)
+    try:
+        if args.action == "list":
+            for t in store.list():
+                busy = "  (port in use)" if tenants.port_in_use(t["gui_port"]) else ""
+                print(f"{t['name']:<32} {t['url']}{busy}  {t['folder']}")
+            return 0
+        if args.action == "create":
+            t = store.create(args.name, args.gui_port, args.dist_port, os.environ.get("MEMORIA_TENANT_DIST_TOKEN", ""),
+                             require_key=args.api_key)
+            print(f"created {t['name']}: GUI port {t['gui_port']}, data in {t['folder']}")
+            if t.get("api_key"):
+                print(f"API key (enter it in the tenant's GUI): {t['api_key']}")
+            return 0
+        if args.action == "delete":
+            store.delete(args.name, args.confirm or "")
+            print(f"deleted {args.name} and its data")
+            return 0
+        tenant = store.get(args.name)
+        if args.action == "env":
+            for key, value in store.env(args.name).items():
+                print(f"{key}={value}")
+            return 0
+        if args.action == "gui":
+            command = tenants.gui_command(tenant)
+            print(f"[tenant {args.name}] GUI on {tenant['url']} (Ctrl-C to stop)", flush=True)
+        else:                                                   # run
+            command = list(args.argv[1:] if args.argv[:1] == ["--"] else args.argv)
+            if not command:
+                print("error: nothing to run; use: hub tenant run NAME -- <command>", file=sys.stderr)
+                return 2
+            if command[0] in ("python", "python3"):
+                command[0] = sys.executable
+        try:
+            return subprocess.call(command, cwd=tenant["folder"], env=store.process_env(args.name))
+        except KeyboardInterrupt:
+            return 130
+        except FileNotFoundError:
+            print(f"error: command not found: {command[0]}", file=sys.stderr)
+            return 127
+    except (tenants.TenantError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_serve(args, config) -> int:
     from .server import HubApp, serve
 
@@ -239,17 +288,25 @@ def cmd_serve(args, config) -> int:
     roots = [Path(r).expanduser() for r in (args.root or [])] or None
     app = HubApp(REPO_ROOT, home=args.home, token=token, roots=roots, max_concurrent=args.max_jobs)
     httpd = serve(app, args.host, args.port)
-    url = f"http://{args.host}:{args.port}/" + (f"?token={token}" if token else "")
+    shown = f"[{args.host.strip('[]')}]" if ":" in args.host else args.host
+    url = f"http://{shown}:{args.port}/"                 # the token is never part of a URL or of the output
     print(f"[hub] Memoria Hub on {url}")
+    if token:
+        print("[hub] the page will ask for the token (--token / MEMORIA_HUB_TOKEN)")
     print(f"[hub] state: {app.home}")
     if args.open:
         import webbrowser
         webbrowser.open(url)
+    def _terminate(*_):                     # so tenant GUIs stop with the Hub on SIGTERM too
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[hub] shutting down (running jobs keep running)")
     finally:
+        app.guis.stop_all()
         httpd.server_close()
     return 0
 
@@ -267,6 +324,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-jobs", type=int, default=2)
     s.add_argument("--open", action="store_true", help="open a browser")
     s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("tenant", help="separate Memoria instances, one per tenant")
+    s.add_argument("--home", default=None, help="hub state directory (same as for serve)")
+    actions = s.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    for name in ("create", "delete", "env", "gui", "run"):
+        a = actions.add_parser(name)
+        a.add_argument("name")
+        if name == "create":
+            a.add_argument("--gui-port", type=int, default=None)
+            a.add_argument("--dist-port", type=int, default=None,
+                           help="own coordinator port (default: the shared DIST_BIND_PORT)")
+            a.add_argument("--api-key", action="store_true", help="generate a key this tenant's GUI requires")
+        if name == "delete":
+            a.add_argument("--confirm", default=None, help="repeat the tenant name")
+        if name == "run":
+            a.add_argument("argv", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_tenant)
 
     s = sub.add_parser("list", help="list adapters")
     s.add_argument("-v", "--verbose", action="store_true")

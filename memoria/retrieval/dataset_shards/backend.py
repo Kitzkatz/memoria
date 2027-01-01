@@ -40,7 +40,7 @@ def merge_reserve_mib():
 
 
 def full_sha256_file(path, chunk_size=1024 * 1024):
-    """Hash every compressed source byte; used for the full corpus identity."""
+    """Hash every compressed source byte; used for full source identity."""
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
         while True:
@@ -147,7 +147,8 @@ class DatasetShardBackend:
                 f"Retired FAISS index is missing for {shard_id} and no durable "
                 "rolling-consolidation checkpoint proves it was absorbed"
             )
-        if self._sha256_file(index_path) != marker.get("index_sha256"):
+        skip = settings.SKIP_INDEX_INTEGRITY_CHECK      # counts below are still enforced
+        if not skip and self._sha256_file(index_path) != marker.get("index_sha256"):
             raise RuntimeError(f"Retired FAISS index checksum mismatch for {shard_id}")
         store = self.manager.open_shard(shard_id)
         try:
@@ -163,11 +164,35 @@ class DatasetShardBackend:
                     f"Retired shard {shard_id} count mismatch: index={total}, "
                     f"buffer={buffered}, ids={len(actual_ids)}, expected={count}"
                 )
-            if self._ids_digest(actual_ids) != marker.get("ids_sha256"):
+            if not skip and self._ids_digest(actual_ids) != marker.get("ids_sha256"):
                 raise RuntimeError(f"Retired FAISS ID checksum mismatch for {shard_id}")
         finally:
             self.manager.close_shard(shard_id, save=False)
         return marker
+
+    @staticmethod
+    def _auto_cleanup_enabled():
+        # Required confirmation means every deletion is authorised by hand (shard-cleanup).
+        return bool(getattr(settings, "SHARD_DELETION_ENABLED", False)
+                    and getattr(settings, "SHARD_AUTO_CLEANUP", False)
+                    and not getattr(settings, "SHARD_CLEANUP_CONFIRMATION", True))
+
+    def _auto_cleanup(self):
+        """After publication: remove redundant files only, never Flat sources."""
+        if not self._auto_cleanup_enabled():
+            return
+        from retrieval.dataset_shards import cleanup
+        removed = cleanup.apply_cleanup(self, cleanup.plan_cleanup(self), reason="automatic")
+        if removed:
+            print(f"[shards] Automatic cleanup removed {removed} redundant file(s).", flush=True)
+
+    def _release_journal(self, shard_id):
+        """Remove a just-verified shard's journal if automatic cleanup is allowed."""
+        journal_path = self.catalog._shard_path(shard_id) / self.journal.filename
+        if self._auto_cleanup_enabled() and journal_path.exists():
+            journal_path.unlink()
+            self._fsync_directory(journal_path.parent)
+        self.journal.forget(shard_id)
 
     def _retire_shard(self, db, ledger_dataset_id, shard_id):
         manifest = self.catalog.get_shard(shard_id)
@@ -176,10 +201,7 @@ class DatasetShardBackend:
         existing = self._load_retirement(shard_id)
         if existing is not None:
             self._verify_retired_shard(manifest, existing)
-            journal_path = self.catalog._shard_path(shard_id) / self.journal.filename
-            if journal_path.exists():
-                journal_path.unlink()
-                self._fsync_directory(journal_path.parent)
+            self._release_journal(shard_id)
             if self.enable_consolidation:
                 self.manager.stage_retired_shard(
                     shard_id, existing,
@@ -275,10 +297,7 @@ class DatasetShardBackend:
         os.replace(tmp_path, marker_path)
         self._fsync_directory(marker_path.parent)
 
-        journal_path = self.catalog._shard_path(shard_id) / self.journal.filename
-        if journal_path.exists():
-            journal_path.unlink()
-            self._fsync_directory(journal_path.parent)
+        self._release_journal(shard_id)
         if self.enable_consolidation:
             self.manager.stage_retired_shard(
                 shard_id, marker,
@@ -408,7 +427,33 @@ class DatasetShardBackend:
             if db is None or not ledger_dataset_id:
                 raise RuntimeError("Sealed shards require SQLite verification before retirement")
             self._retire_shard(db, ledger_dataset_id, shard_id)
+        else:
+            self._persist_on_schedule(shard_id)
         return manifest
+
+    def _persist_on_schedule(self, shard_id) -> bool:
+        """Rewrite the open shard's FAISS file only when enough is unsaved (doubling schedule).
+
+        Rewriting the whole index after every batch costs O(shard size) per batch -- quadratic overall, and the
+        dominant ingestion cost beyond ~100k vectors when measured. The journal already makes every committed batch
+        recoverable, so the index file only needs to be refreshed often enough to bound recovery work: save when the
+        unsaved bytes reach max(DATASET_SHARD_PERSIST_MIN_MIB, bytes already saved). Total bytes written stay within
+        ~2x the final index, and a crash leaves at most about half of the active shard to rebuild from the journal.
+        Sealing, retirement, finalization and cancellation always persist regardless of this schedule.
+        """
+        store = self.manager.open_shard(shard_id)
+        unsaved = getattr(store, "pending", None)
+        if unsaved is None:
+            return False
+        min_bytes = int(getattr(settings, "DATASET_SHARD_PERSIST_MIN_MIB", 64)) * 1024 * 1024
+        record_count = int(self.catalog.get_shard(shard_id).get("record_count", 0))
+        bytes_per_vector = self.dimension * 4
+        saved = max(0, record_count - int(unsaved))
+        if min_bytes > 0 and int(unsaved) * bytes_per_vector < max(min_bytes, saved * bytes_per_vector):
+            return False
+        if not store.save():
+            raise RuntimeError(f"Could not persist FAISS shard {shard_id}: {store.last_save_error}")
+        return True
 
     @staticmethod
     def _lookup_source_ids(db, ledger_dataset_id, source_ids):
@@ -824,7 +869,7 @@ class DatasetShardBackend:
         embedder=None,
         sources: Optional[Sequence[CodebookSource]] = None,
         embed_batch_size: int = 4,
-        sample_size: int = 1_000_000,
+        sample_size: int = None,
         training_scope: str = "all_sources",
     ):
         """Train the shared IVF-PQ codebook from a deterministic sample.
@@ -839,6 +884,8 @@ class DatasetShardBackend:
         if not self.enable_consolidation:
             return None
         reserve_mib = merge_reserve_mib()
+        if sample_size is None:
+            sample_size = int(getattr(settings, "SHARD_CODEBOOK_SAMPLE_SIZE", 1_000_000))
         if self.manager.has_full_corpus_codebook(sample_size):
             print(
                 "[shards] Full-corpus IVF-PQ codebook already validated; "
@@ -860,12 +907,22 @@ class DatasetShardBackend:
             target_sample_count = min(int(sample_size), declared_total)
             if target_sample_count <= 0:
                 raise RuntimeError("Codebook training needs at least one record.")
+            # Fail before the embedding pass if this sample could never train.
+            check = getattr(self.manager, "check_sample_size", None)
+            if callable(check):
+                check(target_sample_count)
             print(
                 f"[shards] Building a deterministic {target_sample_count:,}-vector training "
                 f"sample across {n_sources} source(s). This is a streaming pass; "
                 "no source is decompressed to disk.", flush=True,
             )
             self.manager._preflight_memory(reserve_mib, "full-corpus training sample")
+            budget = getattr(self.manager, "budget", None)
+            if budget is not None:
+                # The sample plus the copy that training makes of it.
+                budget.begin("training sample")
+                budget.require(2 * target_sample_count * self.dimension * 4 / (1024 * 1024),
+                               f"A {target_sample_count:,}-vector codebook sample")
             sample = np.empty((target_sample_count, self.dimension), dtype=np.float32)
             written = 0
             total_seen = 0
@@ -934,6 +991,7 @@ class DatasetShardBackend:
                 memory_reserve_mib=reserve_mib,
                 training_vectors=sample,
                 training_scope=training_scope,
+                whole_corpus=target_sample_count == declared_total,
             )
             del sample
 
@@ -992,11 +1050,11 @@ class DatasetShardBackend:
             finally:
                 self.manager.close_shard(shard_id, save=False)
 
-        # Destructive consolidation is allowed only for the explicitly
+        # Consolidation is allowed only for the explicitly
         # designated full-corpus prepare run, and only after the exact expected
         # source count has been committed and every physical shard is sealed
         # and retired. A merely sealed current catalog is NOT proof that the
-        # 100M-passage source has finished ingesting.
+        # 100M+ record source has finished ingesting.
         manifests = self.catalog.list_shards()
         catalog_count = sum(int(item.get("record_count", 0)) for item in manifests)
         all_sealed = bool(manifests) and all(
@@ -1039,6 +1097,7 @@ class DatasetShardBackend:
                 "physical shard indexes will be retained.",
                 flush=True,
             )
+        self._auto_cleanup()
 
     def manifest_data(self):
         return {

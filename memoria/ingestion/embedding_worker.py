@@ -164,6 +164,20 @@ def _create_onnx_session_options(ort):
     return options
 
 
+def _require_local_model(model_name: str) -> None:
+    """Explain a missing model folder instead of passing a path to the model hub as if it were a repo id.
+
+    Memoria ships no weights. Names such as ``org/model`` are left to Sentence Transformers.
+    """
+    name = str(model_name)
+    looks_local = Path(name).expanduser().is_absolute() or name.startswith(("memory/models/", "./", "../", "~"))
+    if looks_local and not Path(name).expanduser().is_dir():
+        raise FileNotFoundError(
+            f"Embedding model folder not found: {name}. Memoria does not ship model weights. "
+            "Download the model once (docs/INSTALLATION.md, 'Embedding model') and point EMBEDDING_MODEL at the folder."
+        )
+
+
 def _create_torch_model(model_name: str):
     """Build a SentenceTransformer on the torch backend."""
     import torch
@@ -177,6 +191,7 @@ def _create_torch_model(model_name: str):
     except RuntimeError:
         pass
 
+    _require_local_model(model_name)
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(model_name)

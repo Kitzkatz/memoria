@@ -220,7 +220,7 @@ Memoria includes a Model Context Protocol server:
 memoria-mcp
 ```
 
-Available operations: `memory_search`, `memory_store`, `memory_store_many`, `memory_fetch`, `memory_update`, `memory_delete` — letting MCP-compatible clients and agents use Memoria as an external memory system.
+13 tools — search, store (single/batch, optional duplicate skipping), fetch, recent, update, delete (previews first; `confirm=true` to delete), goals, bulk-ingested datasets and stats — with compact size-bounded results, typed output schemas, resources and prompts. `memoria-mcp --check` verifies an installation; `--transport streamable-http` serves HTTP on localhost. See [docs/MCP.md](docs/MCP.md).
 
 ---
 
@@ -265,7 +265,7 @@ memory recall "What does Memoria store?"
 ## PyPI
 
 ```bash
-python -m pip install kitzkatz-memoria
+python -m pip install kitzkatz-memoria   # Python 3.12 or newer
 ```
 
 ## From Source
@@ -392,17 +392,20 @@ memoria/
 └── README.md
 ```
 
-The repository also contains benchmark datasets, test infrastructure, development tooling, and documentation.
+The repository also contains test infrastructure, development tooling, and documentation. Benchmark datasets are not included; obtain them from their publishers.
 
 ---
 
 # Documentation map
 
-[Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Hub](docs/HUB.md) · [Mass ingestion](docs/MASS_INGEST.md) · [MemClamp](docs/MEMCLAMP.md) · [Distributed embedding](docs/DISTRIBUTED.md) · [Subsystems](docs/SUBSYSTEMS.md) · [Worker modes](docs/benchmark_worker_modes.md) · [CUAD](benchmark/CUAD_ADAPTER.md) · [Probulator](benchmark/probulator/README.md) · [Obsidian](benchmark/obsidian/README.md) · [Changelog](incomplete to date coming soon)
+[Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Hub](docs/HUB.md) · [Mass ingestion](docs/MASS_INGEST.md) · [MemClamp](docs/MEMCLAMP.md) · [Distributed embedding](docs/DISTRIBUTED.md) · [Subsystems](docs/SUBSYSTEMS.md) · [Worker modes](docs/benchmark_worker_modes.md) · [CUAD](benchmark/CUAD_ADAPTER.md) · [Probulator](benchmark/probulator/README.md) · [Obsidian](benchmark/obsidian/README.md) · [Changelog](docs/CHANGELOG_2.0.0.md)
 
 # Security notes
 
-* The Hub and the distributed coordinator bind to loopback by default; a non-loopback bind is refused without a token.
+* Every server binds to loopback by default; a non-loopback bind is refused without a token.
+* The API, GUI and MCP HTTP transports check `Host` and `Origin`, and require `MEMORIA_API_KEY` for any remote request.
+* GUI file ingestion is disabled until `MEMORIA_INGEST_ROOTS` names the allowed directories.
+* Full rules and how to report a vulnerability: [Security](Security.md).
 * The distributed transport is a shared-secret token over plain HTTP: use a trusted LAN/VPN or an SSH tunnel.
 * Treat benchmark datasets, pickle caches and generated indexes as data artifacts; they are git-ignored and should not be committed.
 
@@ -410,7 +413,8 @@ The repository also contains benchmark datasets, test infrastructure, developmen
 
 # Requirements
 
-* Python, Linux recommended
+* Python 3.12+, Linux recommended
+* x86-64 with AVX2 is the tested baseline; AVX-512 is never required
 * ~4 GiB RAM recommended, CPU-only supported, GPU optional
 * No cloud service, no API key, LLM optional
 
@@ -432,3 +436,6 @@ MIT License.
 
 **Memory infrastructure first.**
 Local. Composable. Measurable. Extensible. Independent of any particular LLM.
+
+Operations: [consolidation](docs/CONSOLIDATION_2.0.0.md), [mass ingestion](docs/MASS_INGESTION_2.0.0.md).
+Multiple tenants and computers: [tenants and workers](docs/TENANTS_AND_WORKERS_2.0.0.md).

@@ -9,6 +9,7 @@ Every function swallows its own exceptions and logs. Compression is an
 optimization, never a reason for a query to fail.
 """
 
+import warnings
 from pathlib import Path
 
 from cache.config import settings
@@ -30,6 +31,14 @@ def is_active() -> bool:
     return str(getattr(settings, "DB_COMPRESSION", "none")).lower() == "sqlite_zstd"
 
 
+def _warn_uncompressed(reason: str) -> None:
+    """Compression was asked for and is not happening: say so even when debug output is off."""
+    message = (f"DB_COMPRESSION=sqlite_zstd but {reason}; continuing with uncompressed SQLite. "
+               "See docs/INSTALLATION.md (SQLite extensions).")
+    debug(f"[Compression] {message}")
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+
 def load_compression(db_connection) -> bool:
     """Attach sqlite-zstd to a DBConnection. Returns True if loaded."""
     if not is_active():
@@ -37,11 +46,7 @@ def load_compression(db_connection) -> bool:
 
     lib = str(getattr(settings, "DB_ZSTD_LIBRARY", "")).strip()
     if not lib or not Path(lib).exists():
-        debug(
-            f"[Compression] DB_COMPRESSION=sqlite_zstd but "
-            f"DB_ZSTD_LIBRARY unset/missing ({lib!r}); "
-            f"using uncompressed SQLite"
-        )
+        _warn_uncompressed(f"DB_ZSTD_LIBRARY is unset or missing ({lib!r})")
         return False
 
     try:
@@ -52,8 +57,7 @@ def load_compression(db_connection) -> bool:
         debug(f"[Compression] Loaded sqlite-zstd from {lib}")
         return True
     except Exception as e:
-        debug(f"[Compression] sqlite-zstd load failed ({e}); "
-              f"using uncompressed SQLite")
+        _warn_uncompressed(f"loading {lib} failed ({type(e).__name__}: {e})")
         return False
 
 

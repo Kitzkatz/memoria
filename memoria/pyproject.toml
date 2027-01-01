@@ -54,14 +54,14 @@ memoria-perf = "perf.__main__:main"
 [tool.setuptools]
 package-dir = {"" = "."}
 include-package-data = true
-packages = {find = {where = ["."], include = ["*"], exclude = ["tests*", "*.tests*"]}}
+packages = {find = {where = ["."], include = ["*"], exclude = ["tests*", "*.tests*", "memory.models*"]}}
 py-modules = ["_version", "cli", "tui", "app", "gui", "main"]
 
 [tool.setuptools.package-data]
 cache = ["config_template.toml"]
-retrieval = ["synonyms.json"]
+retrieval = ["synonyms.json", "backends/native/*.cpp"]
 ranking = ["signal_registry.json"]
-memory = ["models/all-MiniLM-L6-v2/**/*", "chat_templates/*"]
+memory = ["chat_templates/*"]
 templates = ["index.html"]
 hub = ["static/*.html"]
 benchmark = ["*.json", "*.md"]

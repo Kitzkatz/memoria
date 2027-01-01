@@ -463,12 +463,16 @@ def test_release_metadata_and_packaged_entrypoint_assets_are_consistent():
     assert "gui" in project["tool"]["setuptools"]["py-modules"]
     assert "main" in project["tool"]["setuptools"]["py-modules"]
     assert (ROOT / "templates/index.html").is_file()
-    assert (ROOT / "memory/models/all-MiniLM-L6-v2/model.safetensors").is_file()
+    assert not [p for p in project["tool"]["setuptools"]["package-data"]["memory"] if p.startswith("models")]
 
 
-def test_default_packaged_model_and_chat_template_paths_resolve():
+def test_default_model_is_external_and_chat_template_paths_resolve(tmp_path):
     from cache.config import settings
-    assert Path(settings.EMBEDDING_MODEL).is_dir()
+    from ingestion.embedding_worker import _require_local_model
+    with pytest.raises(FileNotFoundError, match="does not ship model weights"):
+        _require_local_model(str(tmp_path / "absent-model"))
+    _require_local_model(str(tmp_path))                              # an existing folder is accepted
+    _require_local_model("sentence-transformers/all-MiniLM-L6-v2")   # hub names are left alone
     assert Path(settings.CHAT_TEMPLATE_DIR).is_dir()
     assert (Path(settings.CHAT_TEMPLATE_DIR) / settings.CHAT_TEMPLATE_FILE).is_file()
 

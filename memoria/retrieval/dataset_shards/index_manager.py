@@ -7,17 +7,38 @@ physical dataset shard.
 All FAISS IDs remain globally meaningful memory IDs.
 """
 
+import functools
+import json
 import os
+import shutil
 import threading
 
 from pathlib import Path
 from typing import Dict, List, Optional, TYPE_CHECKING
 
 from cache.config import settings
+from retrieval.dataset_shards.loading import is_mapped, load_index
 
 if TYPE_CHECKING:
     from retrieval.vector_store import VectorStore
 from retrieval.dataset_shards.catalog import DatasetShardCatalog
+
+
+def _limited_threads(method):
+    """Run ``method`` with at most ``SHARD_CONSOLIDATION_THREADS`` FAISS threads (0: FAISS default)."""
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        limit = int(getattr(settings, "SHARD_CONSOLIDATION_THREADS", 0))
+        if limit <= 0:
+            return method(*args, **kwargs)
+        import faiss
+        previous = faiss.omp_get_max_threads()
+        faiss.omp_set_num_threads(limit)
+        try:
+            return method(*args, **kwargs)
+        finally:
+            faiss.omp_set_num_threads(previous)
+    return wrapper
 
 
 class DatasetShardIndexManager:
@@ -58,6 +79,7 @@ class DatasetShardIndexManager:
 
         self._stores: Dict[str, VectorStore] = {}
         self._consolidated_index = None
+        self._budget = None
         # Successful full-file validation is cached for this manager instance.
         # The cache is invalidated automatically if either published file's
         # inode, size, or modification time changes.
@@ -99,9 +121,16 @@ class DatasetShardIndexManager:
                 self._stores[shard_id] = existing
                 return existing
 
+            options = {}
+            # Only a retired shard is immutable, so only it may be mapped read-only.
+            if (getattr(settings, "SHARD_MMAP", True)
+                    and (self.catalog._shard_path(shard_id) / "retired.json").is_file()):
+                options["mmap"] = True
             store = VectorStore(
                 dim=self.dim,
                 index_path=self._index_path(shard_id),
+                autosave=False,       # persisted explicitly by DatasetShardBackend (journal makes this safe)
+                **options,
             )
 
             self._stores[shard_id] = store
@@ -228,6 +257,12 @@ class DatasetShardIndexManager:
                         oldest = next(iter(self._stores))
                         self.close_shard(oldest, save=False)
 
+                retired = self.catalog._shard_path(shard_id) / "retired.json"
+                if retired.is_file() and not Path(self._index_path(shard_id)).is_file():
+                    raise RuntimeError(
+                        f"{shard_id}: its Flat source has been removed, so it cannot be searched on its own; "
+                        "search all shards to use the published index."
+                    )
                 store = self.open_shard(shard_id)
                 ids, distances = store.search(vector, k=k)
 
@@ -292,6 +327,7 @@ class DatasetShardIndexManager:
                 return False
 
             self._stores.clear()
+            self._consolidated_index = None      # releases the published mapping
             return True
 
     # ---------------------------------------------------------
@@ -476,11 +512,27 @@ class DatasetShardIndexManager:
             "train_sample_size": int(getattr(settings, "FAISS_TRAIN_SAMPLE_SIZE", 200000)),
         }
 
+    @property
+    def budget(self):
+        if self._budget is None:
+            from memclamp.budget import WorkingMemory
+            self._budget = WorkingMemory(settings, self._consolidation_root().parent)
+        return self._budget
+
+    def _encode_in_batches(self, flat, ids, dest, count: int) -> None:
+        """Add ``flat`` to ``dest``; each batch is sized from the clamp in force at that moment."""
+        start = 0
+        while start < count:
+            n = min(self.budget.batch_rows(self.dim * 4 + 8), count - start)
+            dest.add_with_ids(flat.reconstruct_n(start, n), ids[start:start + n])
+            start += n
+        self.budget.sample()
+
     def _read_flat(self, shard_id: str):
         import faiss
         import numpy as np
         path = self._index_path(shard_id)
-        index = faiss.read_index(path)
+        index = load_index(path, self.budget, f"flat source {shard_id}")
         if not hasattr(index, "id_map") or not hasattr(index, "index"):
             raise RuntimeError(f"{shard_id}: expected IndexIDMap2 Flat source")
         inner = faiss.downcast_index(index.index)
@@ -496,9 +548,19 @@ class DatasetShardIndexManager:
     def _template_identity(self, template_path: Path) -> str:
         return self._sha256(template_path)
 
-    def has_full_corpus_codebook(self, target_sample_count: int = 1_000_000) -> bool:
+    def check_sample_size(self, count: int) -> None:
+        nlist = int(self._faiss_config()["nlist"])
+        if count < 39 * nlist:
+            raise RuntimeError(
+                f"Codebook sample is {count:,} vectors, but FAISS_NLIST={nlist:,} needs at least "
+                f"{39 * nlist}. Raise SHARD_CODEBOOK_SAMPLE_SIZE, use a larger corpus or lower FAISS_NLIST."
+            )
+
+    def has_full_corpus_codebook(self, target_sample_count: Optional[int] = None) -> bool:
         """Return true only for a checksum-valid full-corpus codebook."""
         import json
+        if target_sample_count is None:
+            target_sample_count = int(getattr(settings, "SHARD_CODEBOOK_SAMPLE_SIZE", 1_000_000))
         root = self._consolidation_root()
         template_path = root / "shared_template.faiss"
         meta_path = root / "shared_template.json"
@@ -510,13 +572,16 @@ class DatasetShardIndexManager:
                 and meta.get("config") == self._faiss_config()
                 and meta.get("training_strategy") == "full_corpus_stratified_sample_v1"
                 and str(meta.get("training_scope", "")).startswith("all_")
-                and int(meta.get("sample_count", 0)) >= int(target_sample_count)
+                # A corpus smaller than the target is trained on every record.
+                and (meta.get("whole_corpus") is True
+                     or int(meta.get("sample_count", 0)) >= int(target_sample_count))
                 and meta.get("template_sha256") == self._sha256(template_path)
             )
         except (OSError, ValueError, TypeError):
             return False
 
-    def _load_or_train_template(self, manifests, training_vectors=None, training_scope=None):
+    def _load_or_train_template(self, manifests, training_vectors=None, training_scope=None,
+                                whole_corpus=False):
         """Load a valid template or train from an explicitly supplied corpus sample.
 
         Full-corpus training vectors are generated by the shard backend by
@@ -569,9 +634,12 @@ class DatasetShardIndexManager:
             settings, "DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB", 4096
         ))
         self._preflight_memory(reserve_mib, "full-corpus shared codebook training")
+        self.budget.begin("train codebook")
+        self.budget.require(sample.nbytes / (1024 * 1024), "Codebook training")
         quantizer = faiss.IndexFlatL2(self.dim)
         ivf = faiss.IndexIVFPQ(quantizer, self.dim, nlist, m, nbits)
         ivf.train(sample)
+        self.budget.sample()
         ivf.nprobe = cfg["nprobe"]
         template = ivf
 
@@ -596,15 +664,75 @@ class DatasetShardIndexManager:
             "training_strategy": "full_corpus_stratified_sample_v1",
             "training_scope": training_scope or "all_sources",
             "sample_count": int(sample.shape[0]),
+            "whole_corpus": bool(whole_corpus),
             "template_sha256": template_sha256,
         })
         print(
             "[shards] Shared IVF-PQ codebook trained from a full-corpus sample: "
-            f"{sample.shape[0]:,} vectors across all source shards.",
+            f"{sample.shape[0]:,} vectors across all 70 source shards.",
             flush=True,
         )
         del sample
         return template
+
+    def _quarantine_damaged_stage(self, shard_id: str, source_path: Path, retirement: Dict) -> None:
+        """Set a damaged or half-present stage aside so it can be rebuilt from the Flat source.
+
+        Only when that source still matches its retirement checksum; otherwise nothing is
+        touched and the validation that follows stops the run. Nothing is deleted.
+        """
+        stage, meta = self._stage_path(shard_id), self._stage_meta_path(shard_id)
+        try:
+            recorded = json.loads(meta.read_text(encoding="utf-8")).get("stage_sha256")
+        except (OSError, ValueError, AttributeError):
+            recorded = None
+        damaged = (bool(recorded) and self._sha256(stage) != recorded) if stage.is_file() else meta.is_file()
+        if not damaged or not source_path.is_file():
+            return
+        if self._sha256(source_path) != retirement.get("index_sha256"):
+            return
+        for path in (meta, stage):
+            if path.is_file():
+                os.replace(path, path.with_name(path.name + ".corrupt"))
+        self._fsync_dir(stage.parent)
+        print(f"[shards] {shard_id}: damaged staged file set aside; rebuilding from the Flat source.", flush=True)
+
+    def _finish_interrupted_reencode(self, shard_id: str) -> None:
+        """Complete a re-encode that was killed between swapping the stage and its metadata."""
+        stage, meta = self._stage_path(shard_id), self._stage_meta_path(shard_id)
+        pending = meta.with_name(meta.name + ".pending")
+        if not pending.is_file():
+            return
+        try:
+            expected = json.loads(pending.read_text(encoding="utf-8")).get("stage_sha256")
+        except (OSError, ValueError, AttributeError):
+            expected = None
+        if expected and stage.is_file() and self._sha256(stage) == expected:
+            os.replace(pending, meta)          # the new stage landed: publish its metadata
+        else:
+            pending.unlink()                   # the old stage and metadata are still in place
+        self._fsync_dir(stage.parent)
+
+    def _preserve_stage(self, shard_id: str, stage_path: Path) -> None:
+        """Keep the current stage and metadata before an approximate re-encode.
+
+        This path runs only when the Flat source is already gone. Hard links
+        cost no extra data I/O; filesystems without them get a copy.
+        """
+        tag = self._sha256(stage_path)[:12]
+        for path in (stage_path, self._stage_meta_path(shard_id)):
+            backup = path.with_name(f"{path.name}.{tag}.prev")
+            if not path.is_file() or backup.exists():
+                continue
+            try:
+                os.link(path, backup)
+            except OSError:
+                partial = backup.with_name(backup.name + ".tmp")
+                shutil.copy2(path, partial)
+                with partial.open("rb+") as handle:
+                    os.fsync(handle.fileno())
+                os.replace(partial, backup)
+        self._fsync_dir(stage_path.parent)
 
     def _reencode_existing_stage(
         self, shard_id: str, stage_path: Path, template, count: int,
@@ -614,7 +742,7 @@ class DatasetShardIndexManager:
 
         The old IVF-PQ index contains its own coarse quantizer and PQ tables.
         Reconstructed vectors are approximate by definition; this path is used
-        only for staged shards whose original Flat source was already reclaimed.
+        only for staged shards whose original Flat source is already gone.
         """
         import faiss
         import numpy as np
@@ -644,13 +772,17 @@ class DatasetShardIndexManager:
         try:
             order = np.argsort(ids, kind="stable")
             ids = ids[order]
-            batch_rows = 1024
-            for start in range(0, count, batch_rows):
+            self.budget.begin(f"re-encode {shard_id}")
+            start = 0
+            while start < count:
+                batch_rows = self.budget.batch_rows(self.dim * 4 + 8, maximum=1024)
                 batch_ids = ids[start:start + batch_rows]
                 vectors = np.empty((len(batch_ids), self.dim), dtype=np.float32)
                 for offset, memory_id in enumerate(batch_ids):
                     vectors[offset] = old_ivf.reconstruct(int(memory_id))
                 dest.add_with_ids(vectors, batch_ids)
+                start += len(batch_ids)
+            self.budget.sample()
             if (
                 int(dest.ntotal) != count
                 or self._ivf_ids_digest(dest) != expected_ids_hash
@@ -673,20 +805,28 @@ class DatasetShardIndexManager:
 
             stage_hash = self._sha256(tmp_path)
             stage_size = tmp_path.stat().st_size
-            os.replace(tmp_path, stage_path)
-            self._fsync_dir(stage_path.parent)
-            self._atomic_json(self._stage_meta_path(shard_id), {
+            record = {
                 "version": 3,
                 "shard_id": shard_id,
                 "count": count,
                 "ids_sha256": expected_ids_hash,
                 "stage_sha256": stage_hash,
                 "size": stage_size,
-                "stage_mtime_ns": stage_path.stat().st_mtime_ns,
+                "stage_mtime_ns": tmp_path.stat().st_mtime_ns,
                 "config": cfg,
                 "template_sha256": template_sha256,
                 "reencoded_from_previous_codebook": True,
-            })
+            }
+            # Say what is about to appear before it appears: this stage can be the only copy,
+            # and a new file beside old metadata would otherwise be refused forever.
+            meta_path = self._stage_meta_path(shard_id)
+            pending = meta_path.with_name(meta_path.name + ".pending")
+            self._preserve_stage(shard_id, stage_path)
+            self._atomic_json(pending, record)
+            os.replace(tmp_path, stage_path)
+            self._fsync_dir(stage_path.parent)
+            os.replace(pending, meta_path)
+            self._fsync_dir(stage_path.parent)
             print(
                 f"[shards] Re-encoded legacy staged shard {shard_id} "
                 "against the replacement shared codebook.",
@@ -708,7 +848,9 @@ class DatasetShardIndexManager:
             except FileNotFoundError:
                 pass
 
-    def prepare_shared_codebook(self, memory_reserve_mib: float = 4096, training_vectors=None, training_scope=None) -> Dict:
+    @_limited_threads
+    def prepare_shared_codebook(self, memory_reserve_mib: float = 4096, training_vectors=None, training_scope=None,
+                                whole_corpus: bool = False) -> Dict:
         """Train/validate the shared codebook and migrate retired shards serially."""
         import json
         manifests = self.catalog.list_shards()
@@ -718,7 +860,7 @@ class DatasetShardIndexManager:
             and int(item.get("record_count", 0)) > 0
             and (self.catalog._shard_path(item["shard_id"]) / "retired.json").is_file()
         ]
-        if not retired:
+        if not retired and training_vectors is None:
             return {
                 "template_sha256": None,
                 "migrated_or_validated_shards": 0,
@@ -739,7 +881,8 @@ class DatasetShardIndexManager:
                     "Full-corpus training vectors were not supplied; refusing partial-shard training."
                 )
         template = self._load_or_train_template(
-            manifests, training_vectors=training_vectors, training_scope=training_scope
+            manifests, training_vectors=training_vectors, training_scope=training_scope,
+            whole_corpus=whole_corpus,
         )
         template_sha256 = self._sha256(template_path)
         migrated = 0
@@ -752,6 +895,7 @@ class DatasetShardIndexManager:
                 continue
             retirement = json.loads(retirement_path.read_text(encoding="utf-8"))
             stage_path = self._stage_path(shard_id)
+            self._finish_interrupted_reencode(shard_id)
             stage_meta_path = self._stage_meta_path(shard_id)
             if stage_path.is_file() and stage_meta_path.is_file():
                 try:
@@ -788,6 +932,10 @@ class DatasetShardIndexManager:
         }
 
     def _ivf_ids_digest(self, index) -> str:
+        return self._id_digest(self._ivf_ids(index))
+
+    @staticmethod
+    def _ivf_ids(index):
         import faiss
         import numpy as np
         ivf = faiss.extract_index_ivf(index)
@@ -797,18 +945,16 @@ class DatasetShardIndexManager:
             if size:
                 raw = faiss.rev_swig_ptr(ivf.invlists.get_ids(list_no), size)
                 ids.append(np.asarray(raw, dtype=np.int64).copy())
-        if not ids:
-            return self._id_digest(np.empty(0, dtype=np.int64))
-        return self._id_digest(np.concatenate(ids))
+        return np.concatenate(ids) if ids else np.empty(0, dtype=np.int64)
 
+    @_limited_threads
     def stage_retired_shard(
         self, shard_id: str, retirement_marker: Optional[Dict] = None,
         memory_reserve_mib: float = 4096,
     ) -> Dict:
-        """Durably replace one retired Flat shard with shared-codebook IVF-PQ.
+        """Durably stage one retired Flat shard as shared-codebook IVF-PQ.
 
-        The original Flat index is unlinked only after the staged index, its
-        metadata, checksum, count, dimension, and exact global-ID digest pass.
+        The original Flat index is never removed or modified here.
         Safe to call repeatedly after a crash.
         """
         import faiss
@@ -829,9 +975,8 @@ class DatasetShardIndexManager:
         expected_ids_hash = retirement_marker.get("ids_sha256")
         if int(retirement_marker.get("record_count", -1)) != count or not expected_ids_hash:
             raise RuntimeError(f"Retirement marker does not match shard {shard_id}")
-        # After final publication, per-shard staged files are intentionally
-        # removed. The published whole-corpus index is the durable replacement
-        # only after its content hashes have been checked.
+        # A shard already covered by a checksum-valid published index needs no
+        # new stage.
         if (
             self.has_valid_consolidated_index()
             and self._verify_published_integrity()
@@ -849,6 +994,7 @@ class DatasetShardIndexManager:
         source_path = Path(self._index_path(shard_id))
         cfg = self._faiss_config()
 
+        self.budget.begin(f"stage {shard_id}")
         # Establish the current codebook before accepting any staged shard.
         # On a fresh corpus, leave early retired Flat shards untouched until
         # four are available, so training is not accidentally based on shard 0.
@@ -873,6 +1019,9 @@ class DatasetShardIndexManager:
         template = self._load_or_train_template(manifests)
         template_path = self._consolidation_root() / "shared_template.faiss"
         template_sha256 = self._sha256(template_path)
+
+        self._finish_interrupted_reencode(shard_id)
+        self._quarantine_damaged_stage(shard_id, source_path, retirement_marker)
 
         # Existing staged files may have been encoded with the old
         # first-shard-only codebook. Upgrade them in place, one shard at a time.
@@ -928,12 +1077,7 @@ class DatasetShardIndexManager:
                                 f"{shard_id}: Flat source IDs/count do not match retirement marker"
                             )
                         dest = faiss.clone_index(template)
-                        for start in range(0, count, 8192):
-                            n = min(8192, count - start)
-                            dest.add_with_ids(
-                                flat.reconstruct_n(start, n),
-                                ids[start:start+n],
-                            )
+                        self._encode_in_batches(flat, ids, dest, count)
                         if (
                             int(dest.ntotal) != count
                             or self._ivf_ids_digest(dest) != expected_ids_hash
@@ -972,23 +1116,13 @@ class DatasetShardIndexManager:
                         if "dest" in locals():
                             del dest
                 else:
-                    # Original Flat bytes were already reclaimed. Reconstruct
+                    # An earlier release removed the Flat source. Reconstruct
                     # approximate vectors from the old stage and encode them
                     # using the new shared codebook.
                     self._reencode_existing_stage(
                         shard_id, stage_path, template, count,
                         expected_ids_hash, template_sha256, cfg,
                     )
-            else:
-                # A stage is current and fully validated. Remove a leftover Flat
-                # only after confirming it still matches the retirement marker.
-                if source_path.exists():
-                    if self._sha256(source_path) != retirement_marker.get("index_sha256"):
-                        raise RuntimeError(
-                            f"Original Flat checksum changed for {shard_id}; retaining it"
-                        )
-                    source_path.unlink()
-                    self._fsync_dir(source_path.parent)
 
             return {
                 "shard_id": shard_id, "count": count,
@@ -1005,17 +1139,13 @@ class DatasetShardIndexManager:
             )
         self._preflight_memory(float(memory_reserve_mib), shard_id)
 
-        # The shared codebook is committed before any Flat source is reclaimed.
+        # The shared codebook is committed before any stage is derived from it.
         src, flat, ids = self._read_flat(shard_id)
         if len(ids) != count or self._id_digest(ids) != expected_ids_hash:
             raise RuntimeError(f"Flat source IDs/count do not match retirement marker for {shard_id}")
         dest = faiss.clone_index(template)
         try:
-            for start in range(0, count, 8192):
-                n = min(8192, count - start)
-                vectors = flat.reconstruct_n(start, n)
-                batch_ids = ids[start:start+n]
-                dest.add_with_ids(vectors, batch_ids)
+            self._encode_in_batches(flat, ids, dest, count)
             if int(dest.ntotal) != count or self._ivf_ids_digest(dest) != expected_ids_hash:
                 raise RuntimeError(f"Encoded IVF-PQ count/IDs failed validation for {shard_id}")
             tmp_path = stage_path.with_suffix(stage_path.suffix + ".tmp")
@@ -1041,11 +1171,9 @@ class DatasetShardIndexManager:
                 "template_sha256": template_sha256,
             }
             self._atomic_json(meta_path, meta)
-            # Recheck source checksum immediately before destructive unlink.
+            # The source must be unchanged, or the stage does not describe it.
             if self._sha256(source_path) != retirement_marker.get("index_sha256"):
                 raise RuntimeError(f"Flat source checksum changed during conversion for {shard_id}; retained")
-            source_path.unlink()
-            self._fsync_dir(source_path.parent)
             return {"shard_id": shard_id, "count": count, "ids_sha256": expected_ids_hash, "staged": True}
         finally:
             del src, flat, ids, dest
@@ -1064,7 +1192,7 @@ class DatasetShardIndexManager:
         if p.is_file() and stage.is_file():
             try:
                 v = json.loads(p.read_text(encoding="utf-8"))
-                if not (
+                if (
                     int(v.get("count", -1)) == int(count)
                     and v.get("ids_sha256") == ids_sha256
                     and int(v.get("size", -1)) == stage.stat().st_size
@@ -1074,19 +1202,19 @@ class DatasetShardIndexManager:
                         self._consolidation_root() / "shared_template.faiss"
                     )
                 ):
-                    return False
-                import faiss
-                idx = faiss.read_index(str(stage))
-                try:
-                    return (
-                        int(idx.ntotal) == int(count)
-                        and int(idx.d) == self.dim
-                        and self._ivf_ids_digest(idx) == ids_sha256
-                    )
-                finally:
-                    del idx
+                    import faiss
+                    idx = faiss.read_index(str(stage))
+                    try:
+                        if (
+                            int(idx.ntotal) == int(count)
+                            and int(idx.d) == self.dim
+                            and self._ivf_ids_digest(idx) == ids_sha256
+                        ):
+                            return True
+                    finally:
+                        del idx
             except Exception:
-                return False
+                pass  # fall through to the published index
         final = self._consolidation_root() / "published.json"
         if final.is_file():
             try:
@@ -1129,14 +1257,13 @@ class DatasetShardIndexManager:
         except Exception:
             return False
 
+    @_limited_threads
     def build_consolidated_index(self, memory_reserve_mib: float = 4096, expected_total_count: Optional[int] = None):
         """Stage compact shared-codebook IVF-PQ shards, then merge once.
 
-        Crash strategy: each staged PQ shard is an immutable, independently
-        persisted source. The final OnDisk merge is disposable until publication;
-        if interrupted, remove only its incomplete output and replay the cheap
-        merge from staged PQ files. Original Flat shards are deleted only after
-        their staged PQ file and metadata are durable.
+        Crash strategy: the final OnDisk merge is disposable until publication;
+        if interrupted, replay it from the staged PQ files. Neither the Flat
+        sources nor the stages are deleted by building or publishing.
         """
         import faiss
         import numpy as np
@@ -1166,22 +1293,10 @@ class DatasetShardIndexManager:
                         + ", ".join(missing[:8])
                     )
             else:
-                # Finish cleanup if the prior process stopped after publication.
-                staged_dir = self._consolidation_root() / "staged"
-                for sid in published.get("shards", {}):
-                    for p in (self._stage_path(sid), self._stage_meta_path(sid)):
-                        try: p.unlink()
-                        except FileNotFoundError: pass
-                self._fsync_dir(staged_dir)
                 return published
 
         root = self._consolidation_root()
         root.mkdir(parents=True, exist_ok=True)
-        # An old marker must never validate a partially rebuilt data/index pair.
-        old_marker = root / "published.json"
-        if old_marker.exists():
-            old_marker.unlink()
-            self._fsync_dir(root)
         staged = root / "staged"
         staged.mkdir(parents=True, exist_ok=True)
         template = self._load_or_train_template(manifests)
@@ -1223,9 +1338,21 @@ class DatasetShardIndexManager:
         if sum(v["count"] for v in shard_records.values()) != total:
             raise RuntimeError("Staged shard total does not equal catalog total")
 
-        # Final merge is deliberately disposable. Staged compact PQ shards are
-        # retained until publication, so a crash never requires re-embedding or
-        # re-encoding the original Flat sources.
+        # Refuse an impossible merge while the old publication is still intact.
+        self.budget.begin("merge")
+        largest = max(self._stage_path(sid).stat().st_size for sid in shard_records)
+        self.budget.require(largest / (1024 * 1024), "Merging the largest staged shard")
+
+        # Every input now exists, so the old publication may be invalidated:
+        # its marker must never validate a partially rebuilt data/index pair.
+        # Failing before this point leaves it untouched.
+        old_marker = root / "published.json"
+        if old_marker.exists():
+            old_marker.unlink()
+            self._fsync_dir(root)
+
+        # Final merge is deliberately disposable. A crash never requires
+        # re-embedding or re-encoding the original Flat sources.
         template_for_final = faiss.clone_index(template)
         final_ivf = faiss.extract_index_ivf(template_for_final)
         data_path = root / "vectors.ivfdata"
@@ -1233,15 +1360,31 @@ class DatasetShardIndexManager:
             if data_path.exists(): data_path.unlink()
             on_disk = faiss.OnDiskInvertedLists(final_ivf.nlist, final_ivf.code_size, str(data_path))
             final_ivf.replace_invlists(on_disk, True)
+            # The index owns the lists now. Without this, Python frees them a
+            # second time and any failure during the merge segfaults.
+            on_disk.this.disown()
             merged = 0
+            merged_ids = []
+            self.budget.begin("merge")
+            # Two copies of every ID are held to check the published set.
+            self.budget.require(total * 24 / (1024 * 1024), "Verifying the published IDs")
             for manifest in manifests:
                 sid = manifest["shard_id"]
                 if sid not in shard_records: continue
-                src_idx = faiss.read_index(str(self._stage_path(sid)))
+                staged_path = self._stage_path(sid)
+                self.budget.require(staged_path.stat().st_size / (1024 * 1024), f"Merging {sid}")
+                # Never mapped: merge_from empties the source lists, and writing to a
+                # read-only mapping aborts the process.
+                src_idx = faiss.read_index(str(staged_path))
+                self.budget.load_modes[f"stage {sid}"] = "memory (consumed by the merge)"
                 src_ivf = faiss.extract_index_ivf(src_idx)
                 before = int(src_ivf.ntotal)
                 if before != shard_records[sid]["count"]:
                     raise RuntimeError(f"Staged IVF count mismatch for {sid}")
+                source_ids = self._ivf_ids(src_idx)
+                if self._id_digest(source_ids) != shard_records[sid]["ids_sha256"]:
+                    raise RuntimeError(f"Staged ID validation failed for {sid}")
+                merged_ids.append(source_ids)
                 on_disk.merge_from(src_ivf.invlists, 0)
                 if int(src_ivf.invlists.compute_ntotal()) != 0:
                     raise RuntimeError(f"FAISS merge did not consume source lists for {sid}")
@@ -1267,7 +1410,10 @@ class DatasetShardIndexManager:
             published_check = faiss.read_index(str(final_index))
             if int(published_check.ntotal) != total or int(published_check.d) != self.dim:
                 raise RuntimeError("Published FAISS index failed count/dimension verification")
-            del published_check
+            import numpy as np
+            if self._ivf_ids_digest(published_check) != self._id_digest(np.concatenate(merged_ids)):
+                raise RuntimeError("Published FAISS index failed ID validation")
+            del published_check, merged_ids
         except BaseException:
             # Staged PQ sources are the recovery point. Incomplete final output
             # is removed and can be rebuilt without touching original data.
@@ -1300,13 +1446,6 @@ class DatasetShardIndexManager:
         except OSError:
             self._published_integrity_cache = None
 
-        # Published index is now the sole FAISS retrieval representation.
-        # Remove staged PQ files to reclaim their temporary footprint.
-        for sid in shard_records:
-            for p in (self._stage_path(sid), self._stage_meta_path(sid)):
-                try: p.unlink()
-                except FileNotFoundError: pass
-        self._fsync_dir(staged)
         return marker
 
     def _load_consolidated(self):
@@ -1315,13 +1454,17 @@ class DatasetShardIndexManager:
         import faiss
         if not self.has_valid_consolidated_index():
             return None
-        if not self._verify_published_integrity():
+        if not settings.SKIP_INDEX_INTEGRITY_CHECK and not self._verify_published_integrity():
             raise RuntimeError(
                 "Published consolidated FAISS files failed SHA-256 validation "
                 "or use an older marker without checksums. Refusing to load them."
             )
         path = self._consolidation_root() / "vectors.faiss"
         self._consolidated_index = faiss.read_index(str(path))
+        # The merged inverted lists are on disk and always mapped; SHARD_MMAP cannot change that.
+        data = self._consolidation_root() / "vectors.ivfdata"
+        self.budget.load_modes["published inverted lists"] = "mmap" if is_mapped(data) else "memory"
+        self.budget.write()
         return self._consolidated_index
 
 

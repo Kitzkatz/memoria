@@ -18,6 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+import json
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -73,6 +74,31 @@ def open_readonly_db(path):
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return SimpleNamespace(conn=conn, lock=threading.RLock())
+
+
+def existing_shard_sizes(root, dataset: str, source_path, fingerprint: str) -> list:
+    """Shard sizes this exact source already has data under, the fullest first.
+
+    The dataset's folder name includes the shard size, and the default size depends on the memory free
+    at start-up. A resume has to take the size from disk, or it looks in a new, empty folder.
+    """
+    from retrieval.dataset_shards.backend import shard_dataset_id
+
+    found = []
+    for catalog_path in Path(root).glob("*/catalog.json"):
+        try:
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            size, dataset_id = int(catalog["shard_size"]), catalog["dataset_id"]
+            if dataset_id != shard_dataset_id(dataset, source_path, fingerprint, size):
+                continue
+            records = sum(int(json.loads(m.read_text(encoding="utf-8")).get("record_count", 0))
+                          for m in catalog_path.parent.glob("*/manifest.json"))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        journaled = any(j.stat().st_size for j in catalog_path.parent.glob("*/embeddings.journal"))
+        if records or journaled:
+            found.append((records, size))
+    return [size for _, size in sorted(found, reverse=True)]
 
 
 # ----------------------------------------------------------------------

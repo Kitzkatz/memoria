@@ -16,22 +16,7 @@ def default_roots(repo_root) -> List[Path]:
     env = os.environ.get("MEMORIA_HUB_ROOTS")
     if env:
         return [Path(p).expanduser().resolve() for p in env.split(os.pathsep) if p.strip()]
-    roots = [Path(repo_root), Path.home(), Path.cwd()]
-    for extra in ("/mnt", "/media", "/data", "/srv", "/Volumes", "/run/media"):
-        if Path(extra).is_dir():
-            roots.append(Path(extra))
-    if os.name == "nt":
-        roots += [Path(f"{c}:/") for c in "CDEFGH" if Path(f"{c}:/").exists()]
-    seen, out = set(), []
-    for r in roots:
-        try:
-            rr = r.resolve()
-        except OSError:
-            continue
-        if str(rr) not in seen:
-            seen.add(str(rr))
-            out.append(rr)
-    return out
+    return [Path(repo_root).resolve()]      # anything else must be authorised with --root / MEMORIA_HUB_ROOTS
 
 
 def _inside(path: Path, roots: Sequence[Path]) -> bool:
@@ -43,7 +28,7 @@ def resolve_inside(path, roots: Sequence[Path]) -> Path:
     try:
         resolved = p.resolve()
     except OSError as exc:
-        raise BrowseError(f"cannot resolve {path}: {exc}") from exc
+        raise BrowseError("cannot resolve that path") from exc
     if not _inside(resolved, roots):
         raise BrowseError("path is outside the folders the hub may browse (set MEMORIA_HUB_ROOTS to add more)")
     return resolved
@@ -79,7 +64,8 @@ def list_dir(path, roots: Sequence[Path], *, show_hidden: bool = False, limit: i
 
 
 def places(repo_root, roots: Sequence[Path]) -> List[dict]:
-    out = [{"label": "Memoria repo", "path": str(Path(repo_root).resolve())}, {"label": "Home", "path": str(Path.home())}]
+    out = [{"label": label, "path": str(p)} for label, p in
+           (("Memoria repo", Path(repo_root).resolve()), ("Home", Path.home().resolve())) if _inside(p, roots)]
     for r in roots:
         if str(r) not in {o["path"] for o in out}:
             out.append({"label": str(r), "path": str(r)})

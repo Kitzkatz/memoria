@@ -883,9 +883,18 @@ class FusionWorker(Worker):
             else None
         )
 
-        # Retained for backwards compatibility with callers that provide it.
-        # RRF itself does not use a semantic_weight.
-        self.semantic_weight = semantic_weight
+        # semantic_weight in [0, 1] weights the dense (FAISS) ranking against the lexical (BM25) one:
+        # dense contributions are scaled by 2*w and lexical ones by 2*(1-w). The default 0.5 gives both a factor of exactly
+        # 1.0, i.e. plain RRF with bit-identical scores. (Before 2.0 this value was accepted and silently ignored, so any
+        # sweep of FUSION_SEMANTIC_WEIGHT showed "no effect".)
+        try:
+            weight = float(semantic_weight)
+        except (TypeError, ValueError):
+            weight = 0.5
+        if not (weight == weight) or weight < 0.0 or weight > 1.0:
+            debug(f"[fusion] FUSION_SEMANTIC_WEIGHT={semantic_weight!r} is outside [0, 1]; clamping", category="fusion")
+            weight = 0.5 if weight != weight else min(1.0, max(0.0, weight))
+        self.semantic_weight = weight
 
     @staticmethod
     def _timed_call(fn, payload):
@@ -1070,6 +1079,8 @@ class FusionWorker(Worker):
         )
 
         rrf_scores = {}
+        dense_factor = 2.0 * self.semantic_weight          # exactly 1.0 at the default 0.5
+        sparse_factor = 2.0 * (1.0 - self.semantic_weight)
 
         for memory_id in all_ids:
             score = 0.0
@@ -1079,18 +1090,18 @@ class FusionWorker(Worker):
             )
 
             if rank is not None:
-                score += 1.0 / (
+                score += dense_factor * (1.0 / (
                     rank + rrf_k
-                )
+                ))
 
             rank = bm25_rank.get(
                 memory_id
             )
 
             if rank is not None:
-                score += 1.0 / (
+                score += sparse_factor * (1.0 / (
                     rank + rrf_k
-                )
+                ))
 
             rrf_scores[memory_id] = score
 

@@ -114,7 +114,7 @@ def source_fingerprint(
     """Fingerprint one file or an ordered shard directory.
 
     ``progress(index, total, name, from_cache)`` is called once per shard so a
-    UI can show the current source-shard verification progress.
+    UI can show "Verifying source shard 12/70".
     """
     path = Path(path).resolve()
     if not path.is_dir():

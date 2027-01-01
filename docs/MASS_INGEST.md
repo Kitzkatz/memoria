@@ -11,7 +11,8 @@ memory ingest-verify notes.jsonl     # read-only integrity check;  --deep re-che
 ```
 
 Interrupted? Run the **same command again**. That is the whole recovery procedure for ordinary interruptions
-(Ctrl-C, closed laptop, power loss, a killed process).
+(Ctrl-C, closed laptop, power loss, a killed process). A resume keeps the shard size the data was written with, even if
+auto-config would now choose another.
 
 Ingested data is searched automatically by `memory recall`, the HTTP API and the MCP server.
 
@@ -62,7 +63,7 @@ than ingesting wrongly.
 
 ```bash
 memory ingest /data/shards/ --dataset big \
-    --expected-shards 4 --expected-records 2000000 --shard-id-prefix 'docs_{shard:02d}_'
+    --expected-shards 70 --expected-records 100000000 --shard-id-prefix 'docs_{shard:02d}_'
 ```
 
 A missing shard, a record in the wrong shard, a malformed line or a wrong total fails loudly instead of producing a
@@ -86,8 +87,8 @@ journal, the database ledger and the FAISS ids are proven to agree (and the jour
 * **Searchable only when consistent:** at start-up the registered datasets are attached to search only if those three
   counts agree; otherwise they are skipped and the reason is logged. Attaching never modifies shard files, so a query
   process cannot interfere with an ingestion that is running.
-* **Nothing is deleted without proof:** retirement verifies before it deletes; consolidation (below) verifies before
-  it removes anything.
+* **Nothing is deleted unless you allow it:** retired embedding journals are kept unless `SHARD_DELETION_ENABLED =
+  true`, and even then a journal is removed only after its shard index is verified. Consolidation removes no shard data.
 
 ### Reading `ingest-status` / `ingest-verify`
 
@@ -98,6 +99,7 @@ says what to do. Exit status of `ingest-verify` is non-zero on any error.
 |---|---|---|
 | `uncommitted_batch` | info | embedded but not yet committed records; resuming reuses them |
 | `journal_torn_tail` | warning | half-written journal frame after a crash; resuming repairs it |
+| `index_behind_journal` | warning | the active shard's index file lags the committed records (refreshed on a schedule); the rest is in the journal; resuming rebuilds it |
 | `shard_unretired` | warning | a shard was sealed but its retirement was interrupted; resuming completes it after verifying |
 | `source_changed` | warning (complete) / error (partial) | the source differs from what was ingested; a finished dataset still reflects the old source, a partial one cannot be resumed |
 | `ledger_mismatch`, `shard_count_mismatch` | error | counts disagree; **do not delete anything**, run `ingest-verify --deep` and keep the output |
@@ -133,8 +135,89 @@ python -m massingest ingest --source corpus.jsonl.gz --store main         # same
 
 `--consolidate` merges the retired shards into a single IVF-PQ index after the dataset is verified complete. It needs the
 exact record count (counted for you if `--expected-records` is not given), trains a shared codebook from a deterministic
-sample of the whole source, cannot be combined with `--on-duplicate skip`, and removes per-shard indexes only after the
-merged index is verified.
+sample of the whole source, and cannot be combined with `--on-duplicate skip`.
+
+The codebook sample is `SHARD_CODEBOOK_SAMPLE_SIZE` vectors (default 1,000,000), or the whole corpus if smaller. It
+must be at least 39 x `FAISS_NLIST` (159,744 at the default 4096).
+
+Consolidation keeps every per-shard Flat index and staged IVF-PQ file, including after publication. Plan disk space for
+all three copies: with 384-dimensional vectors and `FAISS_M = 96` that is roughly 1.75 GB per million records, of which
+about 1.5 GB is the Flat sources. Retained embedding journals (the default, `SHARD_DELETION_ENABLED = false`) add about
+1.55 GB per million, for roughly 3.3 GB in total.
+
+Searches that use the published index are approximate (IVF-PQ), so ordering can differ from the per-shard Flat
+search. On a 6,000-record trial with `FAISS_NLIST=64`, all 40 sampled records stayed in their own top 10 and 37 of
+40 queries kept the same first result.
+
+### Settings, status and cleanup
+
+| setting | default | effect |
+|---|---|---|
+| `SHARD_AUTO_CONSOLIDATION` | false | consolidate on every mass ingestion (skipped with `--on-duplicate skip` or `--no-shards`) |
+| `SHARD_MANUAL_CONSOLIDATION` | true | allow `shard-consolidate` and `ingest --consolidate` |
+| `SHARD_AUTO_CLEANUP` | false | remove retired journals and duplicate stages automatically; needs deletion enabled and confirmation off |
+| `SHARD_DELETION_ENABLED` | false | permit any removal of shard data |
+| `SHARD_CLEANUP_CONFIRMATION` | true | every deletion needs the preview's token (false: `--yes` is enough, and automatic cleanup may run) |
+
+```bash
+memory shard-status SOURCE
+memory shard-consolidate SOURCE                          # a completed ingestion; needs the source and the embedder
+memory shard-cleanup SOURCE                              # preview: files, sizes, token
+memory shard-cleanup SOURCE --confirm TOKEN              # delete exactly what was previewed
+memory shard-cleanup SOURCE --include-sources            # preview including Flat originals
+```
+
+Automatic cleanup never removes a Flat source. A shard whose source has been removed can no longer be searched on its
+own; searches across all shards use the published index. Removing sources leaves only the compressed published vectors, so the
+exact vectors can then be recreated only by embedding the text again. Every deletion is written to `deletions.jsonl`
+in the dataset's shard directory.
+
+### Memory clamp and mmap
+
+`SHARD_MEMORY_CLAMP_MIB` (default 4096) limits the private memory one consolidation step adds; conversion batches are
+sized from it and it is re-read at every batch boundary. `memory shard-clamp SOURCE --set MIB` changes it for one
+dataset, also while a job runs. A step whose estimate does not fit stops with nothing lost; run the command again after
+raising the clamp. It is not a kernel limit: FAISS allocates internally, so `shard-status` reports peak use and overruns.
+
+With `SHARD_MMAP = true`, Flat sources and retired shards are mapped where FAISS supports it (`IO_FLAG_MMAP_IFC`);
+otherwise the load falls back to memory and the status report says why. The published inverted lists are always mapped.
+Mapped pages still occupy RAM while in use; they are reported separately as file-backed memory.
+
+### Hub GUI
+
+The **Shards** tab of `python -m hub serve` shows the same status, runs consolidation, previews and confirms cleanup, moves
+a dataset's clamp, and saves the `SHARD_` settings to `config.toml` (the only keys the hub writes there).
+`SHARD_CONSOLIDATION_THREADS` limits FAISS threads during consolidation.
+
+### Triple check
+
+`python tools/shard_triple_vet.py --scale quick|standard|large [--workdir DIR]` (also on the hub's Run tab) verifies
+function, memory behaviour and crash/deletion safety on disposable data, and writes `report.json` in the work folder.
+Each step is killed and reported if it passes `--max-ram-mib` (default 8192). Without `--only` it runs every group.
+
+## Performance
+
+`python -m benchmark.ingest_profile` profiles the real pipeline (real SQLite transactions, fsync'd journals, FAISS
+shards, checkpoints; only the embedding model is replaced by a hash embedder whose speed you set with
+`--embed-docs-per-s`). It reports **three different throughputs and never mixes them**: *embedding* (time inside the
+embedder), *vector insertion* (FAISS add + shard persistence only) and *committed* (durable end to end), plus the SQLite
+writer's own rate. Always measure your real model's rate separately; it is the number that decides everything else.
+
+Measured on a 1-core 2.1 GHz Xeon VM (not your hardware; 384-dimensional vectors, 20k-250k records):
+
+* Everything except embedding runs at **~7,500-8,500 committed records/s** and stays flat as the shard grows.
+* With an emulated 150 docs/s model, committed throughput is **140 docs/s**: embedding is 94% of main-thread time, and the
+  SQLite writer thread (which overlaps embedding) is busy ~0% of the time. Ingestion overhead is not the limit; the model is.
+
+**A bottleneck found by profiling:** before this release the shard's whole FAISS index file was rewritten after *every*
+batch (a side effect of `FAISS_SAVE_EVERY=100` with 512-record batches). That is quadratic in the shard size: committed
+throughput fell from 10.6k to 4.7k records/s between 10k and 100k records, and a 500k-vector flat shard would have
+written hundreds of GB over its lifetime. The embedding journal already makes every committed batch recoverable, so the
+index file is now refreshed on a doubling schedule (`DATASET_SHARD_PERSIST_MIN_MIB`, default 64: save when the unsaved
+vectors reach that size or the already-saved size, whichever is larger; always at shard seal, retire, finish and cancel).
+Total bytes written are now linear in the data (about twice the final index), and a crash leaves at most about half of the
+active shard to rebuild from the journal on resume. `ingest-verify --deep` reports a lagging index as the warning
+`index_behind_journal`. Set the option to 0 to restore per-batch saves (slower; makes a *running* ingestion searchable).
 
 ## Engine reference
 
@@ -160,8 +243,9 @@ connects ingested datasets to search.
 ## Known limits
 
 * **Verified here:** the pipeline, recovery paths, verification and attach logic are tested against real SQLite and real
-  FAISS with a fake embedder (including `kill -9` campaigns). End-to-end ingestion with the real embedding model and real
-  IVF-PQ training/consolidation has **not** been run in this environment; try `--limit-docs 1000` on your machine first.
+  FAISS with a fake embedder (including `kill -9` campaigns). The real embedding model has been run end to end only at
+  6,000 records, including `kill -9`, disk-full and IVF-PQ consolidation (`FAISS_NLIST=64`). Nothing near large-corpus
+  scale has been run here; try `--limit-docs 1000` on your machine first.
 * Deleting a memory removes it from the primary index and the database; its vector can remain in an ingested dataset's
   shard until that dataset is re-ingested (searches skip rows that no longer exist).
 * BM25/TF-IDF structures are not built during ingestion (query-time concerns, excluded for huge corpora). Use `--fts5`.

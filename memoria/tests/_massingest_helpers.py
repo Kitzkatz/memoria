@@ -18,7 +18,7 @@ DIM = 4
 class FakeVectorStore:
     _persisted = {}
 
-    def __init__(self, dim, index_path=None):
+    def __init__(self, dim, index_path=None, autosave=True, mmap=False):
         self.dim = dim
         self.index_path = index_path
         self.rows = {k: v.copy() for k, v in self._persisted.get(index_path, {}).items()}

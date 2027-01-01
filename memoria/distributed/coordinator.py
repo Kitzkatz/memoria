@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -30,6 +32,13 @@ from .protocol import (MAX_BODY_BYTES, MAX_LEASE_WAIT_S, PROBE_TEXTS, PROTOCOL_V
 
 LOCAL = "local"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def _host_name(host: str) -> str:
+    try:
+        return (urlsplit(f"//{host}").hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 class DistributedError(RuntimeError):
@@ -154,9 +163,17 @@ class Coordinator:
         with self._cond:
             self._workers.setdefault(LOCAL, _Worker(LOCAL, "local (this machine)", now, now, ready=True))
 
+    #: An idle worker long-polls every few seconds; one silent this long and holding nothing is gone.
+    IDLE_GONE_SECONDS = 30.0
+
     def ready_workers(self, *, include_local: bool = True) -> int:
+        """Workers that passed the model check and are still there."""
         with self._cond:
-            return sum(1 for w in self._workers.values() if w.ready and (include_local or w.id != LOCAL))
+            now = self.clock()
+            busy = {t.worker for t in self._tasks.values() if t.status == "leased"}
+            return sum(1 for w in self._workers.values()
+                       if w.ready and (include_local or w.id != LOCAL)
+                       and (w.id == LOCAL or w.id in busy or now - w.last_seen <= self.IDLE_GONE_SECONDS))
 
     # ---- submitting / waiting -----------------------------------------------
     def submit(self, texts: Sequence[str], batch_size: Optional[int] = None) -> int:
@@ -349,22 +366,29 @@ class Coordinator:
 # HTTP front end
 # ----------------------------------------------------------------------
 
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 class CoordinatorServer:
     """Serve a :class:`Coordinator` over HTTP (stdlib). ``port=0`` picks a free port."""
 
     def __init__(self, coordinator: Coordinator, host: str = "127.0.0.1", port: int = 5200, token: Optional[str] = None):
-        if host not in LOOPBACK and not token:
+        if host not in LOOPBACK and not (token or "").strip():
             raise ValueError("a non-loopback bind requires a token (DIST_TOKEN)")
         self.coordinator = coordinator
         self.token = token or None
-        self.httpd = ThreadingHTTPServer((host, port), self._handler())
+        host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        server = _IPv6Server if ":" in host else ThreadingHTTPServer
+        self.httpd = server((host, port), self._handler())
         self.httpd.daemon_threads = True
         self.host, self.port = self.httpd.server_address[0], self.httpd.server_address[1]
         self._thread: Optional[threading.Thread] = None
 
     @property
     def url(self) -> str:
-        shown = "127.0.0.1" if self.host in ("0.0.0.0", "") else self.host
+        shown = "127.0.0.1" if self.host in ("0.0.0.0", "") else "[::1]" if self.host == "::" else self.host
+        shown = f"[{shown}]" if ":" in shown and not shown.startswith("[") else shown
         return f"http://{shown}:{self.port}"
 
     def start(self) -> "CoordinatorServer":
@@ -381,14 +405,24 @@ class CoordinatorServer:
     def dispatch(self, method: str, path: str, headers: Dict[str, str], body: bytes) -> tuple:
         """Pure request handler -> ``(status, payload dict)``; used by the socket handler and tests."""
         coord = self.coordinator
+        # Workers are not browsers. Refusing web origins, and foreign host names when there is no
+        # token, keeps a page the user visits from registering itself and reading the corpus.
+        if "origin" in headers:
+            return 403, {"error": "browser requests are not accepted"}
+        if self.token is None and headers.get("host") and _host_name(headers["host"]) not in LOOPBACK:
+            return 403, {"error": "host not allowed without a token"}
         try:
-            if path == "/v1/ping" and method == "GET":
+            # ping is open only on a loopback coordinator; a reachable one authenticates everything
+            open_ping = self.token is None or self.host in LOOPBACK
+            if path == "/v1/ping" and method == "GET" and open_ping:
                 return 200, {"ok": True, "version": PROTOCOL_VERSION}
             if self.token is not None:
                 supplied = headers.get("authorization", "")
                 supplied = supplied[7:] if supplied.lower().startswith("bearer ") else ""
                 if not hmac.compare_digest(supplied.encode(), self.token.encode()):
                     return 401, {"error": "missing or invalid token"}
+            if method == "GET" and path == "/v1/ping":
+                return 200, {"ok": True, "version": PROTOCOL_VERSION}
             if method == "GET" and path == "/v1/status":
                 return 200, coord.status()
             if method != "POST":
@@ -443,7 +477,13 @@ class CoordinatorServer:
             server_version = "MemoriaDist/1"
 
             def _serve(self):
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:          # read(-1) would wait for the peer to hang up
+                    self.send_error(400, "invalid Content-Length")
+                    return
                 body = self.rfile.read(min(length, MAX_BODY_BYTES + 1)) if length else b""
                 status, payload = server.dispatch(self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body)
                 data = json.dumps(payload, default=str).encode("utf-8")
