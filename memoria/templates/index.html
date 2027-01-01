@@ -3,80 +3,86 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Memory Daemon — GUI</title>
+    <title>Memoria — GUI</title>
+    <!-- MEMORIA_AUTH_CONFIG -->
     <style>
+:root{--bg:#000;--panel:#0b0b0b;--panel2:#141414;--line:#4a2a0a;--text:#f5f5f5;--dim:#a8a29e;--accent:#ff8c1a;--ok:#39d98a;--warn:#d99a00;--bad:#e5484d;--violet:#ffb366;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=matrix]{--bg:#000;--panel:#0b0b0b;--panel2:#141414;--line:#4a2a0a;--text:#39ff6a;--dim:#22a84a;--accent:#ff8c1a;--ok:#39d98a;--warn:#d99a00;--bad:#e5484d;--violet:#ffb366;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{--bg:#fff;--panel:#fff7ee;--panel2:#ffedd8;--line:#f3b26b;--text:#111;--dim:#5c544d;--accent:#c2560a;--ok:#0b7a34;--warn:#d99a00;--bad:#e5484d;--violet:#9a4a0a;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light-green]{--bg:#fff;--panel:#fff7ee;--panel2:#ffedd8;--line:#f3b26b;--text:#0b6b2b;--dim:#3f7a52;--accent:#c2560a;--ok:#0b7a34;--warn:#d99a00;--bad:#e5484d;--violet:#9a4a0a;--mono:ui-monospace,Menlo,Consolas,monospace}
+
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
             font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-            background: #0d1117;
-            color: #c9d1d9;
+            background: var(--bg);
+            color: var(--text);
             padding: 2rem;
             max-width: 1200px;
             margin: 0 auto;
             min-height: 100vh;
         }
-        h1 { font-size: 2rem; font-weight: 600; margin-bottom: 0.25rem; color: #f0f6fc; }
-        .subtitle { color: #8b949e; margin-bottom: 2rem; font-size: 1rem; }
+        h1 { font-size: 2rem; font-weight: 600; margin-bottom: 0.25rem; color: var(--text); }
+        .subtitle { color: var(--dim); margin-bottom: 2rem; font-size: 1rem; }
         .search-box { display: flex; gap: 0.75rem; margin-bottom: 2rem; flex-wrap: wrap; }
-        .search-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: #161b22; border: 1px solid #30363d; border-radius: 8px; color: #c9d1d9; outline: none; min-width: 200px; }
-        .search-box input:focus { border-color: #58a6ff; }
-        .search-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: #238636; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
-        .search-box button:hover { background: #2ea043; }
-        .search-box button.secondary { background: #21262d; color: #c9d1d9; }
-        .search-box button.secondary:hover { background: #30363d; }
+        .search-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; color: var(--text); outline: none; min-width: 200px; }
+        .search-box input:focus { border-color: var(--accent); }
+        .search-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
+        .search-box button:hover { background: var(--accent); }
+        .search-box button.secondary { background: var(--panel2); color: var(--text); }
+        .search-box button.secondary:hover { background: var(--line); }
         .results { margin-top: 1.5rem; }
-        .result-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 0.75rem; transition: border-color 0.15s; }
-        .result-card:hover { border-color: #58a6ff; }
-        .result-rank { font-weight: 600; color: #58a6ff; font-size: 0.85rem; margin-bottom: 0.25rem; }
-        .result-text { font-size: 1rem; line-height: 1.5; color: #f0f6fc; }
-        .result-meta { display: flex; gap: 1rem; margin-top: 0.5rem; font-size: 0.75rem; color: #8b949e; flex-wrap: wrap; }
-        .result-meta span { background: #21262d; padding: 0.15rem 0.6rem; border-radius: 12px; }
-        .score-bar { height: 4px; background: #30363d; border-radius: 2px; margin-top: 0.5rem; overflow: hidden; }
-        .score-bar-fill { height: 100%; background: #58a6ff; border-radius: 2px; transition: width 0.3s; }
-        .store-section { margin-top: 2rem; padding-top: 2rem; border-top: 1px solid #30363d; }
-        .store-section h2 { font-size: 1.25rem; color: #f0f6fc; margin-bottom: 0.75rem; }
+        .result-card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 0.75rem; transition: border-color 0.15s; }
+        .result-card:hover { border-color: var(--accent); }
+        .result-rank { font-weight: 600; color: var(--accent); font-size: 0.85rem; margin-bottom: 0.25rem; }
+        .result-text { font-size: 1rem; line-height: 1.5; color: var(--text); }
+        .result-meta { display: flex; gap: 1rem; margin-top: 0.5rem; font-size: 0.75rem; color: var(--dim); flex-wrap: wrap; }
+        .result-meta span { background: var(--panel2); padding: 0.15rem 0.6rem; border-radius: 12px; }
+        .score-bar { height: 4px; background: var(--line); border-radius: 2px; margin-top: 0.5rem; overflow: hidden; }
+        .score-bar-fill { height: 100%; background: var(--accent); border-radius: 2px; transition: width 0.3s; }
+        .store-section { margin-top: 2rem; padding-top: 2rem; border-top: 1px solid var(--line); }
+        .store-section h2 { font-size: 1.25rem; color: var(--text); margin-bottom: 0.75rem; }
         .store-box { display: flex; gap: 0.75rem; flex-wrap: wrap; }
-        .store-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: #161b22; border: 1px solid #30363d; border-radius: 8px; color: #c9d1d9; outline: none; min-width: 200px; }
-        .store-box input:focus { border-color: #58a6ff; }
-        .store-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: #1f6feb; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
+        .store-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; color: var(--text); outline: none; min-width: 200px; }
+        .store-box input:focus { border-color: var(--accent); }
+        .store-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
         .store-box button:hover { background: #388bfd; }
         .toast { padding: 0.5rem 1rem; border-radius: 6px; margin-top: 0.5rem; font-size: 0.9rem; display: none; }
-        .toast.success { display: block; background: #23863633; color: #3fb950; border: 1px solid #23863655; }
-        .toast.error { display: block; background: #da363333; color: #f85149; border: 1px solid #da363355; }
-        .loading { color: #8b949e; font-style: italic; margin-top: 1rem; }
-        .stats { display: flex; gap: 2rem; flex-wrap: wrap; margin: 1rem 0 0.5rem 0; font-size: 0.85rem; color: #8b949e; }
-        .stats strong { color: #f0f6fc; }
+        .toast.success { display: block; background: var(--accent)33; color: var(--ok); border: 1px solid var(--accent)55; }
+        .toast.error { display: block; background: #da363333; color: var(--bad); border: 1px solid #da363355; }
+        .loading { color: var(--dim); font-style: italic; margin-top: 1rem; }
+        .stats { display: flex; gap: 2rem; flex-wrap: wrap; margin: 1rem 0 0.5rem 0; font-size: 0.85rem; color: var(--dim); }
+        .stats strong { color: var(--text); }
 
         /* Chat section */
-        .chat-section { margin-top: 2rem; padding-top: 2rem; border-top: 1px solid #30363d; }
-        .chat-section h2 { font-size: 1.25rem; color: #f0f6fc; margin-bottom: 0.75rem; }
+        .chat-section { margin-top: 2rem; padding-top: 2rem; border-top: 1px solid var(--line); }
+        .chat-section h2 { font-size: 1.25rem; color: var(--text); margin-bottom: 0.75rem; }
         .chat-box { display: flex; gap: 0.75rem; flex-wrap: wrap; }
-        .chat-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: #161b22; border: 1px solid #30363d; border-radius: 8px; color: #c9d1d9; outline: none; min-width: 200px; }
-        .chat-box input:focus { border-color: #58a6ff; }
-        .chat-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: #1f6feb; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
+        .chat-box input { flex: 1; padding: 0.75rem 1rem; font-size: 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; color: var(--text); outline: none; min-width: 200px; }
+        .chat-box input:focus { border-color: var(--accent); }
+        .chat-box button { padding: 0.75rem 1.5rem; font-size: 1rem; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 500; transition: background 0.15s; }
         .chat-box button:hover { background: #388bfd; }
-        .chat-response { margin-top: 0.75rem; padding: 1rem; background: #161b22; border: 1px solid #30363d; border-radius: 8px; color: #f0f6fc; white-space: pre-wrap; min-height: 60px; }
+        .chat-response { margin-top: 0.75rem; padding: 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; color: var(--text); white-space: pre-wrap; min-height: 60px; }
 
         .ingest-section {
             margin-top: 2rem;
             padding-top: 2rem;
-            border-top: 1px solid #30363d;
+            border-top: 1px solid var(--line);
         }
         .ingest-section h2 {
             font-size: 1.25rem;
-            color: #f0f6fc;
+            color: var(--text);
             margin-bottom: 0.75rem;
         }
         .ingest-box {
             margin-bottom: 1.5rem;
             padding: 1rem;
-            background: #161b22;
-            border: 1px solid #30363d;
+            background: var(--panel);
+            border: 1px solid var(--line);
             border-radius: 8px;
         }
         .ingest-box h3 {
             font-size: 1rem;
-            color: #f0f6fc;
+            color: var(--text);
             margin-bottom: 0.5rem;
         }
         .ingest-box input[type="text"],
@@ -84,20 +90,20 @@
             width: 100%;
             padding: 0.5rem 0.75rem;
             font-size: 0.9rem;
-            background: #0d1117;
-            border: 1px solid #30363d;
+            background: var(--bg);
+            border: 1px solid var(--line);
             border-radius: 6px;
-            color: #c9d1d9;
+            color: var(--text);
             outline: none;
             margin-bottom: 0.5rem;
         }
         .ingest-box input:focus {
-            border-color: #58a6ff;
+            border-color: var(--accent);
         }
         .ingest-box button {
             padding: 0.5rem 1.5rem;
             font-size: 0.9rem;
-            background: #1f6feb;
+            background: var(--accent);
             color: white;
             border: none;
             border-radius: 6px;
@@ -115,10 +121,25 @@
         }
         
         @media (max-width: 640px) { body { padding: 1rem; } .search-box { flex-direction: column; } .store-box { flex-direction: column; } .chat-box { flex-direction: column; } }
-    </style>
+    h1,h2{color:var(--accent);text-transform:uppercase;letter-spacing:.08em}.card{border-color:var(--line)}button:hover{box-shadow:0 0 8px var(--accent)}
+#theme{position:fixed;right:10px;bottom:10px;z-index:50;background:var(--panel);color:var(--text);border:1px solid var(--accent);padding:4px}
+</style>
 </head>
 <body>
-    <h1>🧠 Memory Daemon</h1>
+    <section id="auth-panel" hidden style="margin:0 0 1.5rem;padding:1rem;border:1px solid var(--line);border-radius:8px;background:var(--panel)">
+        <label for="api-key">Memoria API key required for this server</label>
+        <div style="display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap">
+            <input id="api-key" type="password" autocomplete="current-password" placeholder="Enter API key" style="flex:1;min-width:200px;padding:.65rem;background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:6px" />
+            <button id="save-api-key" type="button" style="padding:.65rem 1rem">Use key for this tab</button>
+        </div>
+        <div style="margin:.75rem 0">
+            <label><input type="checkbox" id="skip-integrity"> Skip index integrity check (old indexes, this session)</label>
+            <button id="restore-index" type="button" class="secondary" hidden>Restore set-aside index</button>
+            <div id="integrity-status"></div>
+        </div>
+        <p id="api-key-status" role="status" style="margin-top:.5rem;color:var(--dim);font-size:.85rem"></p>
+    </section>
+    <h1>🧠 Memory Daemon <span id="tenant-badge"></span></h1>
     <p class="subtitle">Local‑first cognitive memory for LLMs</p>
 
     <!-- Search -->
@@ -157,7 +178,7 @@
         
         <div class="ingest-box">
             <h3>Code</h3>
-            <input type="text" id="codePathInput" placeholder="Directory path (e.g., /home/cats/projects/my_code)" />
+            <input type="text" id="codePathInput" placeholder="Directory path (e.g., /path/to/my_code)" />
             <input type="number" id="codeMaxFiles" placeholder="Max files (default: 1000)" value="1000" />
             <button onclick="doIngestCode()">Ingest Code</button>
             <div id="codeStatus" class="ingest-status"></div>
@@ -165,7 +186,7 @@
 
         <div class="ingest-box">
             <h3>PDF</h3>
-            <input type="text" id="pdfPathInput" placeholder="File path (e.g., /home/cats/documents/research.pdf)" />
+            <input type="text" id="pdfPathInput" placeholder="File path (e.g., /path/to/research.pdf)" />
             <input type="number" id="pdfMaxPages" placeholder="Max pages (default: 100)" value="100" />
             <button onclick="doIngestPDF()">Ingest PDF</button>
             <div id="pdfStatus" class="ingest-status"></div>
@@ -173,6 +194,60 @@
     </div>
 
     <script>
+        const authPanel = document.getElementById('auth-panel');
+        const apiKeyInput = document.getElementById('api-key');
+        const apiKeyStatus = document.getElementById('api-key-status');
+        if (window.MEMORIA_AUTH_REQUIRED) {
+            authPanel.hidden = false;
+            apiKeyInput.value = sessionStorage.getItem('memoria_api_key') || '';
+            apiKeyStatus.textContent = apiKeyInput.value
+                ? 'A key is saved for this tab. Requests will verify it with the server.'
+                : 'Enter the key configured by the server administrator.';
+        }
+        document.getElementById('save-api-key').addEventListener('click', () => {
+            const key = apiKeyInput.value.trim();
+            if (key) {
+                sessionStorage.setItem('memoria_api_key', key);
+                apiKeyStatus.textContent = 'Key saved for this tab.';
+            } else {
+                sessionStorage.removeItem('memoria_api_key');
+                apiKeyStatus.textContent = 'Key cleared.';
+            }
+        });
+        function showIntegrity(state) {
+            const status = document.getElementById('integrity-status');
+            if (state.error) { status.textContent = '❌ ' + state.error; return; }
+            if (typeof state.skip !== 'boolean') { status.textContent = ''; return; }
+            document.getElementById('skip-integrity').checked = state.skip;
+            document.getElementById('restore-index').hidden = !(state.skip && state.set_aside.length);
+            status.textContent = state.vectors + ' vectors loaded' +
+                (state.set_aside.length ? '; set aside: ' + state.set_aside.join(', ') : '');
+        }
+
+        async function integrity(body) {
+            const options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
+            try { showIntegrity(await (await apiFetch('/settings/integrity-check', options)).json()); }
+            catch (err) { showIntegrity({ error: err.message }); }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            const box = document.getElementById('skip-integrity');
+            box.addEventListener('change', () => integrity({ skip: box.checked }));
+            document.getElementById('restore-index').addEventListener('click', () => {
+                if (window.confirm('Swap the set-aside index back in? The current one is kept under a .replaced name.')) {
+                    integrity({ skip: true, restore: true });
+                }
+            });
+            integrity();
+        });
+
+        async function apiFetch(url, options = {}) {
+            const headers = new Headers(options.headers || {});
+            const key = sessionStorage.getItem('memoria_api_key');
+            if (key) headers.set('X-API-Key', key);
+            return fetch(url, { ...options, headers });
+        }
+
         const API_BASE = window.location.origin;
 
         // --- Query ---
@@ -190,7 +265,7 @@
             statsDiv.innerHTML = '';
 
             try {
-                const resp = await fetch(`${API_BASE}/query`, {
+                const resp = await apiFetch(`${API_BASE}/query`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ query })
@@ -200,7 +275,7 @@
                 loadingDiv.style.display = 'none';
 
                 if (data.error) {
-                    resultsDiv.innerHTML = `<div class="result-card" style="border-color:#f85149;">❌ Error: ${data.error}</div>`;
+                    resultsDiv.innerHTML = `<div class="result-card" style="border-color:var(--bad);">❌ Error: ${escapeHtml(data.error)}</div>`;
                     return;
                 }
 
@@ -214,7 +289,7 @@
                 `;
 
                 if (results.length === 0) {
-                    resultsDiv.innerHTML = `<div class="result-card" style="border-color:#8b949e;">No results found.</div>`;
+                    resultsDiv.innerHTML = `<div class="result-card" style="border-color:var(--dim);">No results found.</div>`;
                     return;
                 }
 
@@ -227,7 +302,7 @@
                             <div class="result-rank">${r.rank || '?'}</div>
                             <div class="result-text">${escapeHtml(r.text || '')}</div>
                             <div class="result-meta">
-                                <span>${r.memory_type || 'semantic'}</span>
+                                <span>${escapeHtml(r.memory_type || 'semantic')}</span>
                                 <span>score: ${score.toFixed(4)}</span>
                                 ${r.graph_hit ? '<span>🔗 graph</span>' : ''}
                             </div>
@@ -239,7 +314,7 @@
 
             } catch (err) {
                 loadingDiv.style.display = 'none';
-                resultsDiv.innerHTML = `<div class="result-card" style="border-color:#f85149;">❌ Request failed: ${err.message}</div>`;
+                resultsDiv.innerHTML = `<div class="result-card" style="border-color:var(--bad);">❌ Request failed: ${escapeHtml(err.message)}</div>`;
             }
         }
 
@@ -254,7 +329,7 @@
             toast.style.display = 'none';
 
             try {
-                const resp = await fetch(`${API_BASE}/store`, {
+                const resp = await apiFetch(`${API_BASE}/store`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ text })
@@ -286,10 +361,10 @@
 
             const responseDiv = document.getElementById('chatResponse');
             responseDiv.innerHTML = '⏳ Thinking...';
-            responseDiv.style.color = '#8b949e';
+            responseDiv.style.color = 'var(--dim)';
 
             try {
-                const resp = await fetch(`${API_BASE}/chat`, {
+                const resp = await apiFetch(`${API_BASE}/chat`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ prompt })
@@ -297,15 +372,15 @@
                 const data = await resp.json();
 
                 if (data.error) {
-                    responseDiv.innerHTML = `❌ Error: ${data.error}`;
-                    responseDiv.style.color = '#f85149';
+                    responseDiv.innerHTML = `❌ Error: ${escapeHtml(data.error)}`;
+                    responseDiv.style.color = 'var(--bad)';
                 } else {
-                    responseDiv.innerHTML = `🤖 ${data.response}`;
+                    responseDiv.innerHTML = `🤖 ${escapeHtml(data.response)}`;
                     responseDiv.style.color = '#f0f6fc';
                 }
             } catch (err) {
-                responseDiv.innerHTML = `❌ Request failed: ${err.message}`;
-                responseDiv.style.color = '#f85149';
+                responseDiv.innerHTML = `❌ Request failed: ${escapeHtml(err.message)}`;
+                responseDiv.style.color = 'var(--bad)';
             }
         }
 
@@ -319,10 +394,10 @@
             if (!directory) return;
 
             statusDiv.innerHTML = '⏳ Ingesting code...';
-            statusDiv.style.color = '#8b949e';
+            statusDiv.style.color = 'var(--dim)';
 
             try {
-                const resp = await fetch('/ingest_code', {
+                const resp = await apiFetch('/ingest_code', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ directory, max_files })
@@ -330,15 +405,15 @@
                 const data = await resp.json();
 
                 if (data.error) {
-                    statusDiv.innerHTML = '❌ ' + data.error;
-                    statusDiv.style.color = '#f85149';
+                    statusDiv.innerHTML = '❌ ' + escapeHtml(data.error);
+                    statusDiv.style.color = 'var(--bad)';
                 } else {
-                    statusDiv.innerHTML = '✅ ' + data.message;
-                    statusDiv.style.color = '#3fb950';
+                    statusDiv.innerHTML = '✅ ' + escapeHtml(data.message);
+                    statusDiv.style.color = 'var(--ok)';
                 }
             } catch (err) {
-                statusDiv.innerHTML = '❌ Request failed: ' + err.message;
-                statusDiv.style.color = '#f85149';
+                statusDiv.innerHTML = '❌ Request failed: ' + escapeHtml(err.message);
+                statusDiv.style.color = 'var(--bad)';
             }
         }
 
@@ -352,10 +427,10 @@
             if (!filepath) return;
 
             statusDiv.innerHTML = '⏳ Ingesting PDF...';
-            statusDiv.style.color = '#8b949e';
+            statusDiv.style.color = 'var(--dim)';
 
             try {
-                const resp = await fetch('/ingest_pdf', {
+                const resp = await apiFetch('/ingest_pdf', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ filepath, max_pages })
@@ -363,15 +438,15 @@
                 const data = await resp.json();
 
                 if (data.error) {
-                    statusDiv.innerHTML = '❌ ' + data.error;
-                    statusDiv.style.color = '#f85149';
+                    statusDiv.innerHTML = '❌ ' + escapeHtml(data.error);
+                    statusDiv.style.color = 'var(--bad)';
                 } else {
-                    statusDiv.innerHTML = '✅ ' + data.message;
-                    statusDiv.style.color = '#3fb950';
+                    statusDiv.innerHTML = '✅ ' + escapeHtml(data.message);
+                    statusDiv.style.color = 'var(--ok)';
                 }
             } catch (err) {
-                statusDiv.innerHTML = '❌ Request failed: ' + err.message;
-                statusDiv.style.color = '#f85149';
+                statusDiv.innerHTML = '❌ Request failed: ' + escapeHtml(err.message);
+                statusDiv.style.color = 'var(--bad)';
             }
         }
 
@@ -402,5 +477,13 @@
             if (e.key === 'Enter') doChat();
         });
     </script>
+<select id="theme" aria-label="Theme"><option value="cyber">Black / white text</option><option value="matrix">Black / green text</option><option value="light">White / black text</option><option value="light-green">White / green text</option></select>
+<script>(function(){var s=document.getElementById("theme"),t="cyber";try{t=localStorage.getItem("memoria-theme")||t}catch(e){}function set(v){document.documentElement.dataset.theme=v;s.value=v}set(t);s.onchange=function(){set(s.value);try{localStorage.setItem("memoria-theme",s.value)}catch(e){}}})();</script>
+<script>
+if (window.MEMORIA_TENANT) {
+  document.getElementById("tenant-badge").textContent = "· tenant: " + window.MEMORIA_TENANT;
+  document.title = window.MEMORIA_TENANT + " · " + document.title;
+}
+</script>
 </body>
 </html>

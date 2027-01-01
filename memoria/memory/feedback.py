@@ -68,6 +68,19 @@ class FeedbackLoop:
                 f"[Plugin] Failed to register custom feedback recorders: {e}"
             )
 
+    def clear_scope(self) -> None:
+        """Clear ID-keyed feedback when switching to another database scope.
+
+        This intentionally does not persist the empty state: benchmark scope
+        changes must not overwrite the user's normal feedback file.
+        """
+        with self._lock:
+            self.memory_feedback.clear()
+            self.query_history.clear()
+            self.session_clicks.clear()
+            self._last_update.clear()
+            self._dirty = False
+
     # -------------------------
     # Record user behavior
     # -------------------------
@@ -384,13 +397,21 @@ class FeedbackLoop:
             with self._lock:
                 self.memory_feedback = defaultdict(
                     float,
-                    data.get("memory_feedback", {})
+                    {
+                        int(mem_id): float(score)
+                        for mem_id, score in data.get("memory_feedback", {}).items()
+                        if str(mem_id).lstrip("-").isdigit()
+                    },
                 )
                 self.query_history = defaultdict(
                     list,
-                    data.get("query_history", {})
+                    data.get("query_history", {}),
                 )
-                self._last_update = data.get("last_update", {})
+                self._last_update = {
+                    int(mem_id): float(timestamp)
+                    for mem_id, timestamp in data.get("last_update", {}).items()
+                    if str(mem_id).lstrip("-").isdigit()
+                }
 
         except FileNotFoundError:
             pass

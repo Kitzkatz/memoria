@@ -10,6 +10,7 @@ from datetime import datetime
 from shared.memory_interface import MemoryInterface
 from cache.config import settings
 from core.logger import debug, info
+from _version import __version__
 
 # Signal registry
 try:
@@ -55,9 +56,10 @@ def format_goals(goals):
     lines = [f"{'ID':<6} {'Goal':<30} {'Progress':<12} {'Status'}"]
     lines.append("-" * 70)
     for g in goals:
+        field = lambda name: str(g.get(name, "") if isinstance(g, dict) else getattr(g, name, ""))
         lines.append(
-            f"{g['id']:<6} {g.get('goal', '')[:28]:<30} "
-            f"{g.get('progress', '')[:12]:<12} {g.get('status', '')}"
+            f"{field('id'):<6} {field('goal')[:28]:<30} "
+            f"{field('progress')[:12]:<12} {field('status')}"
         )
     return "\n".join(lines)
 
@@ -392,7 +394,9 @@ class MemoryShell(cmd.Cmd):
             if not progress and not status:
                 print("Error: At least one of --progress or --status required.")
                 return
-            self.mem.update_goal(goal_id, progress=progress, status=status)
+            if self.mem.update_goal(goal_id, progress=progress, status=status) == 0:
+                print(f"Error: No goal with ID {goal_id}.")
+                return
             print(f"Goal {goal_id} updated.")
         except ValueError:
             print("Error: Goal ID must be a number.")
@@ -422,7 +426,7 @@ class MemoryShell(cmd.Cmd):
         try:
             db = self.mem.controller.system.db
             count = db.count()
-            print(f"Memoria v1.0")
+            print(f"Memoria v{__version__}")
             print(f"Database: {settings.DB_PATH}")
             print(f"Total memories: {count}")
             print(f"Embedding model: {settings.EMBEDDING_MODEL}")
@@ -725,6 +729,11 @@ class MemoryShell(cmd.Cmd):
 
     def emptyline(self):
         pass
+
+    def do_EOF(self, arg):
+        """Ctrl-D or end of piped input: leave instead of looping on it."""
+        print("\nGoodbye.")
+        return True
 
 
 def main():

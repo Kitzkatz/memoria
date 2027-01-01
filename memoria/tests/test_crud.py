@@ -627,3 +627,82 @@ def test_update_metadata_preserves_json_round_trip(db_conn):
         stored == new_metadata,
         f"Metadata JSON did not round-trip: {stored}",
     )
+
+
+def test_update_text_recomputes_derived_fields(db_conn):
+    conn, lock = db_conn
+
+    mem_id = seed_memory(conn, lock, text="Original")
+
+    crud.update(conn, mem_id, text="  Hello   WORLD again ")
+
+    fetched = crud.fetch(conn, mem_id)
+
+    require(
+        fetched["normalized_text"] == "hello world again",
+        f"normalized_text not recomputed: {fetched['normalized_text']!r}",
+    )
+    require(
+        fetched["tokens"] == ["hello", "world", "again"],
+        f"tokens not recomputed: {fetched['tokens']!r}",
+    )
+    require(fetched["token_count"] == 3, "token_count not recomputed")
+
+
+def test_update_text_respects_supplied_derived_fields(db_conn):
+    conn, lock = db_conn
+
+    mem_id = seed_memory(conn, lock, text="Original")
+
+    crud.update(
+        conn, mem_id,
+        text="New text",
+        normalized_text="custom",
+        tokens=["custom"],
+        token_count=1,
+    )
+
+    fetched = crud.fetch(conn, mem_id)
+
+    require(fetched["normalized_text"] == "custom", "supplied normalized_text overwritten")
+    require(fetched["tokens"] == ["custom"], "supplied tokens overwritten")
+
+
+def test_update_rejects_unknown_memory_type(db_conn):
+    conn, lock = db_conn
+
+    mem_id = seed_memory(conn, lock, text="Original")
+
+    with pytest.raises(ValueError):
+        crud.update(conn, mem_id, memory_type="semantic; DROP TABLE memories")
+
+    require(
+        crud.fetch(conn, mem_id)["memory_type"] == "general",
+        "memory_type changed despite rejection",
+    )
+
+
+def test_delete_returns_false_for_missing_or_already_deleted(db_conn):
+    conn, lock = db_conn
+
+    mem_id = seed_memory(conn, lock, text="To delete")
+
+    require(crud.delete(conn, mem_id) is True, "First delete should return True")
+    require(crud.delete(conn, mem_id) is False, "Repeat delete should return False")
+    require(crud.delete(conn, 999999) is False, "Unknown ID should return False")
+
+
+def test_insert_rolls_back_main_row_when_type_mirror_fails(db_conn):
+    conn, lock = db_conn
+    conn.execute("DROP TABLE memories_semantic")
+    with pytest.raises(sqlite3.OperationalError):
+        crud.insert(conn, lock, make_record(text="atomic", memory_type="semantic"))
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+
+def test_insert_many_rolls_back_all_rows_when_type_mirror_fails(db_conn):
+    conn, lock = db_conn
+    conn.execute("DROP TABLE memories_semantic")
+    records = [make_record(text="general"), make_record(text="semantic", memory_type="semantic")]
+    with pytest.raises(sqlite3.OperationalError): crud.insert_many(conn, lock, records)
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0

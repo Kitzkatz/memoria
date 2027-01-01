@@ -1,5 +1,6 @@
 # graph/numpy_graph.py
 import json
+import threading
 import numpy as np
 from collections import deque
 from typing import List, Dict, Set, Optional, Tuple, Any
@@ -21,7 +22,29 @@ class NumpyGraph:
         self._weights: Dict[Tuple[int, int], float] = {}
         self._built = False
 
+        # Set when new edges were written to the graph table after the
+        # in-memory matrix was built; cleared by refresh_if_dirty().
+        self._dirty = False
+        self._refresh_lock = threading.Lock()
+
         self.build()
+
+    def mark_dirty(self):
+        """Note that the graph table changed; rebuild lazily before search."""
+        self._dirty = True
+
+    def refresh_if_dirty(self):
+        """Rebuild from the DB once if edges were added since the last build."""
+        if not self._dirty:
+            return False
+
+        with self._refresh_lock:
+            if not self._dirty:
+                return False
+            # Clear first so a store racing with the rebuild re-dirties it.
+            self._dirty = False
+            self.rebuild()
+            return True
 
     def _resolve_entity_id(self, entity):
         """
@@ -59,8 +82,14 @@ class NumpyGraph:
         edge_data = []
 
         for row in rows:
-            source = row["source"]
-            target = row["target"]
+            # graph.source/target are TEXT-affinity columns, so SQLite hands
+            # back '12' for the integer entity ID 12. Normalize to int so
+            # keys match the ints used by every lookup (and from_dict()).
+            try:
+                source = int(row["source"])
+                target = int(row["target"])
+            except (TypeError, ValueError):
+                continue
             relation = row["relation"]
             weight = float(row["weight"] or 1.0)
             memory_id = row["memory_id"]
@@ -246,8 +275,10 @@ class NumpyGraph:
     def _load_pickle(self, filepath: str) -> bool:
         """Legacy pickle loader (for backward compatibility)."""
         import pickle
+        from cache.pickle_integrity import verify_pickle
 
         try:
+            verify_pickle(filepath)
             with open(filepath, "rb") as f:
                 data = pickle.load(f)
 
@@ -401,6 +432,71 @@ class NumpyGraph:
                 break
 
         return list(memory_ids)[:limit]
+
+    def multi_hop_search_scored(
+        self,
+        entity_names: List[Any],
+        depth: int = 2,
+        limit: int = 200,
+        hop_decay: float = 0.5,
+    ) -> List[Tuple[int, float]]:
+        """Like multi_hop_search(), but returns (memory_id, score).
+
+        A memory linked directly to a query entity scores 1.0 for that
+        entity; one reached through h hops scores ``hop_decay ** h`` (best
+        hop per entity). Scores add up across query entities, so memories
+        that tie several entities together rank first. Deterministic:
+        sorted by (-score, memory_id). multi_hop_search() is unchanged.
+        """
+        if not self._built or not entity_names:
+            return []
+
+        scores: Dict[int, float] = {}
+
+        for entity in entity_names:
+            canonical_id = self._resolve_entity_id(entity)
+
+            if canonical_id is None:
+                continue
+
+            idx = self.entity_id.get(canonical_id)
+
+            if idx is None:
+                continue
+
+            best: Dict[int, float] = {}
+
+            for memory_id in self.memory_ids.get(idx, []):
+                best[memory_id] = 1.0
+
+            visited = {idx}
+            frontier = {idx}
+
+            for hop in range(1, max(0, depth) + 1):
+                if not frontier:
+                    break
+
+                mask = self.adj_matrix[list(frontier), :] > 0
+                reached = set(np.where(mask.any(axis=0))[0])
+                frontier = reached - visited
+                visited.update(frontier)
+
+                weight = hop_decay ** hop
+
+                for node in frontier:
+                    for memory_id in self.memory_ids.get(node, []):
+                        if best.get(memory_id, 0.0) < weight:
+                            best[memory_id] = weight
+
+                if len(visited) > limit:
+                    break
+
+            for memory_id, value in best.items():
+                scores[memory_id] = scores.get(memory_id, 0.0) + value
+
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+        return ranked[:limit]
 
     def shortest_path(
         self,

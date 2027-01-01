@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% if page.title %}{{ page.title }} | {% endif %}{{ site.title }}</title>
+<meta name="description" content="{{ site.description }}">
+<link rel="stylesheet" href="{{ '/assets/site.css' | relative_url }}">
+</head>
+<body>
+<header><a class="brand" href="{{ '/' | relative_url }}">Memoria <small>2.0.0</small></a><nav><a href="{{ '/INSTALLATION.html' | relative_url }}">Install</a><a href="{{ '/ARCHITECTURE.html' | relative_url }}">Architecture</a><a href="{{ '/HUB.html' | relative_url }}">Hub</a><a href="{{ '/MCP.html' | relative_url }}">MCP</a><a href="{{ '/CHANGELOG_2.0.0.html' | relative_url }}">Changelog</a><a href="{{ '/BENCHMARKS.html' | relative_url }}">Benchmarks</a><a href="https://github.com/Kitzkatz/memoria">GitHub</a></nav></header>
+<main>{{ content }}</main>
+<footer>Memoria is released under the MIT License.</footer>
+<script type="module">
+const blocks = document.querySelectorAll('.language-mermaid');
+if (blocks.length) {
+  const {default: mermaid} = await import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs');
+  blocks.forEach(b => { const p = document.createElement('pre'); p.className = 'mermaid'; p.textContent = b.textContent; (b.closest('div.highlighter-rouge') || b.parentElement).replaceWith(p); });
+  mermaid.initialize({startOnLoad: false, theme: 'dark'});
+  await mermaid.run();
+}
+</script>
+</body>
+</html>

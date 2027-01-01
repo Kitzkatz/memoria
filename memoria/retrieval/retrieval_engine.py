@@ -1,9 +1,12 @@
+
+import json
+import time
+from typing import List, Dict, Optional, Set
+
 from core.logger import debug
 from memory.models import MemoryRecord
 from ranking.models import CandidateRecord
 from cache.config import settings
-import time
-from typing import List, Dict, Optional, Set
 
 
 class RetrievalEngine:
@@ -19,11 +22,21 @@ class RetrievalEngine:
     # -------------------------------------
 
     def _build_memory_record(self, row):
+        tokens = row["tokens"]
+        if isinstance(tokens, str):
+            tokens = json.loads(tokens) if tokens else []
+
+        if not isinstance(tokens, list):
+            raise TypeError(
+                f"Expected tokens to be a list or JSON array string, "
+                f"got {type(tokens).__name__}"
+            )
+
         return MemoryRecord(
             id=row["id"],
             text=row["text"],
             normalized_text=row["normalized_text"],
-            tokens=row["tokens"],
+            tokens=tokens,
             token_count=row["token_count"],
             memory_type=row["memory_type"],
             metadata=row["metadata"],
@@ -261,3 +274,4 @@ class RetrievalEngine:
         debug(f"[TIMING] TOTAL retrieve: {total_ms:.2f}ms - {len(candidates)} total candidates")
 
         return candidates
+

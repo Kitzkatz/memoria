@@ -39,11 +39,12 @@ class GoalTracker:
         values.append(goal_id)
 
         with self.db.lock:
-            self.db.conn.execute(
+            changed = self.db.conn.execute(
                 f"UPDATE goals SET {', '.join(fields)} WHERE id = ?",
                 values
-            )
+            ).rowcount
             self.db.conn.commit()
+        return changed
 
     def get(self, goal_id):
 

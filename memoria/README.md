@@ -1,4 +1,4 @@
-# Memoria 1.0.0
+# Memoria 2.0.0
 
 **Local-first, LLM-agnostic memory infrastructure with parallel hybrid retrieval, multi-signal ranking, declarative type routing, temporal retrieval, and a plugin-based architecture.**
 
@@ -6,16 +6,32 @@ Memoria provides a complete memory substrate without requiring a cloud service, 
 
 * **CPU-only** · **~4 GB RAM capable** · **No cloud dependency** · **No API keys required**
 * **LLM optional** · **MIT licensed** · **Python**
-* **CLI · TUI · GUI · API · MCP**
+* **CLI · TUI · GUI · API · MCP · Hub**
 * **Pluggable retrieval and extension architecture**
-
-**Memoria 1.0.0 is the first official public release.**
 
 ## Documentation
 
 Full documentation, architecture notes, configuration reference, adapter documentation, retrieval details, and benchmark methodology:
 
 **https://kitzkatz.github.io/memoria/**
+
+## What's new in 2.0.0
+
+An operations layer around the 1.1.3 engine; retrieval, ranking and storage logic are unchanged. See the [2.0.0 changelog](docs/CHANGELOG_2.0.0.md).
+
+* **Hub** — one control center for every adapter, ingestion workflow, diagnostics view, results comparison and settings view ([docs](docs/HUB.md)).
+* **Mass ingestion** — `memory ingest FILE_OR_FOLDER`: resumable, verified bulk loading of JSONL, JSON, CSV, TSV and text, sized automatically for your machine; re-run the same command after any interruption ([docs](docs/MASS_INGEST.md)).
+* **MemClamp** — configurable, pluggable memory gating ([docs](docs/MEMCLAMP.md)).
+* **Distributed embedding** — optional multi-computer embedding behind the embedder interface, off by default ([docs](docs/DISTRIBUTED.md)).
+* **FLOPs / GOPS instrumentation** — analytic encoder cost model and live meter (estimates, not hardware counters).
+* **`fts5_sparse`** pure lexical worker.
+
+### Benchmark worker development
+
+CUAD, LongMemEval and LoCoMo share a worker-selection interface.
+Use `--retrieval-mode worker:<name>` to isolate one registered worker, or
+`--retrieval-mode workers:<name1,name2,...>` to test an explicit worker set.
+See [`docs/benchmark_worker_modes.md`](docs/benchmark_worker_modes.md).
 
 ---
 
@@ -204,7 +220,7 @@ Memoria includes a Model Context Protocol server:
 memoria-mcp
 ```
 
-Available operations: `memory_search`, `memory_store`, `memory_store_many`, `memory_fetch`, `memory_update`, `memory_delete` — letting MCP-compatible clients and agents use Memoria as an external memory system.
+13 tools — search, store (single/batch, optional duplicate skipping), fetch, recent, update, delete (previews first; `confirm=true` to delete), goals, bulk-ingested datasets and stats — with compact size-bounded results, typed output schemas, resources and prompts. `memoria-mcp --check` verifies an installation; `--transport streamable-http` serves HTTP on localhost. See [docs/MCP.md](docs/MCP.md).
 
 ---
 
@@ -249,15 +265,15 @@ memory recall "What does Memoria store?"
 ## PyPI
 
 ```bash
-python -m pip install kitzkatz-memoria
+python -m pip install kitzkatz-memoria   # Python 3.12 or newer
 ```
 
 ## From Source
 
 ```bash
 git clone https://github.com/KitzKatz/Memoria.git
-cd memoria/memoria
-python -m pip install -e .
+cd Memoria/memoria
+python -m pip install -e ".[dev]"      # extras: onnx, probulator
 ```
 
 No external LLM or API key required for core memory and retrieval functionality.
@@ -272,7 +288,20 @@ memory recall "What is Memoria?"
 memory info
 memoria-mcp
 memory plugin create
+python -m hub serve          # Hub GUI at http://127.0.0.1:5100
 ```
+
+## Command-line entry points
+
+| Command | Purpose |
+|---|---|
+| `memory` / `memory-tui` | CLI and terminal UI |
+| `memoria-mcp` | MCP server |
+| `memoria-hub` (`python -m hub`) | Hub control center and adapter runner |
+| `memoria-massingest` (`python -m massingest`) | Mass-ingestion pipeline |
+| `memoria-dist` (`python -m distributed`) | Distributed worker / status / self-test |
+| `memoria-perf` (`python -m perf`) | FLOPs / GOPS estimates and probes |
+| `memoria-probulate` | Probulator CLI |
 
 ---
 
@@ -295,13 +324,15 @@ PLUGIN_DISABLED_PLUGINS = []
 export MEMORY_PLUGIN_AUTO_LOAD=true
 ```
 
-See the configuration documentation for the complete settings reference.
+The distributed, MemClamp and performance subsystems use `DIST_*`, `MEMCLAMP_*` and `PERF_*`. See the [configuration guide](docs/CONFIGURATION.md); `cache/config.py` and `cache/config_template.toml` are authoritative.
 
 ---
 
 # Benchmarking
 
-Memoria includes infrastructure for evaluating retrieval, latency, ranking, and memory-system behavior — LongMemEval, LoCoMo, synthetic workloads, benchmark analysis, result formatting, batch loading, memory extraction, and question extraction.
+Memoria includes infrastructure for evaluating retrieval, latency, ranking, and memory-system behavior — LongMemEval, LoCoMo, CUAD, Obsidian and GitHub ingestion, ranked-retrieval result analysis, synthetic workloads, benchmark analysis, result formatting, batch loading, memory extraction, and question extraction.
+
+Do not compare metrics across datasets or protocols as if they were one measurement: retrieval quality, ingestion throughput (ONNX embed rate vs. FAISS add rate) and estimated FLOPs/GOPS are separate things.
 
 Full reproduction commands, dataset preparation, cache behavior, and analysis tooling are documented separately rather than duplicated here.
 
@@ -331,16 +362,21 @@ Configured retrieval deadline: **~125 ms**. Actual latency varies with workload,
 ```text
 memoria/
 ├── blackboard/
-├── benchmark/
-│   ├── github/
-│   └── obsidian/
-├── cache/
+├── benchmark/        # adapters (LongMemEval, LoCoMo, CUAD, Obsidian, GitHub, Probulator), ranking evaluation
+├── cache/            # settings, caches, config template
+├── config_profiles/  # bulk_ingest / onnx_embedder / sqlite_zstd settings profiles
 ├── core/
 ├── db/
+├── distributed/      # remote embedding coordinator and workers
+├── docs/
 ├── graph/
+├── hub/              # adapter registry, job runner, GUI/API
 ├── ingestion/
+├── massingest/       # staged bulk-ingestion pipeline
+├── memclamp/         # memory policy and gates
 ├── memory/
 ├── memoria_mcp/
+├── perf/             # compute-cost model and meter
 ├── plugins/
 ├── ranking/
 ├── retrieval/
@@ -356,13 +392,29 @@ memoria/
 └── README.md
 ```
 
-The repository also contains benchmark datasets, test infrastructure, development tooling, and documentation.
+The repository also contains test infrastructure, development tooling, and documentation. Benchmark datasets are not included; obtain them from their publishers.
+
+---
+
+# Documentation map
+
+[Installation](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration](docs/CONFIGURATION.md) · [Hub](docs/HUB.md) · [Mass ingestion](docs/MASS_INGEST.md) · [MemClamp](docs/MEMCLAMP.md) · [Distributed embedding](docs/DISTRIBUTED.md) · [Subsystems](docs/SUBSYSTEMS.md) · [Worker modes](docs/benchmark_worker_modes.md) · [CUAD](benchmark/CUAD_ADAPTER.md) · [Probulator](benchmark/probulator/README.md) · [Obsidian](benchmark/obsidian/README.md) · [Changelog](docs/CHANGELOG_2.0.0.md)
+
+# Security notes
+
+* Every server binds to loopback by default; a non-loopback bind is refused without a token.
+* The API, GUI and MCP HTTP transports check `Host` and `Origin`, and require `MEMORIA_API_KEY` for any remote request.
+* GUI file ingestion is disabled until `MEMORIA_INGEST_ROOTS` names the allowed directories.
+* Full rules and how to report a vulnerability: [Security](Security.md).
+* The distributed transport is a shared-secret token over plain HTTP: use a trusted LAN/VPN or an SSH tunnel.
+* Treat benchmark datasets, pickle caches and generated indexes as data artifacts; they are git-ignored and should not be committed.
 
 ---
 
 # Requirements
 
-* Python, Linux recommended
+* Python 3.12+, Linux recommended
+* x86-64 with AVX2 is the tested baseline; AVX-512 is never required
 * ~4 GiB RAM recommended, CPU-only supported, GPU optional
 * No cloud service, no API key, LLM optional
 
@@ -384,3 +436,6 @@ MIT License.
 
 **Memory infrastructure first.**
 Local. Composable. Measurable. Extensible. Independent of any particular LLM.
+
+Operations: [consolidation](docs/CONSOLIDATION_2.0.0.md), [mass ingestion](docs/MASS_INGESTION_2.0.0.md).
+Multiple tenants and computers: [tenants and workers](docs/TENANTS_AND_WORKERS_2.0.0.md).

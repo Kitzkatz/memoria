@@ -1106,3 +1106,20 @@ def test_builtin_llama_template_contains_expected_sections(
         "{user}" in result,
         "Built-in template missing user variable",
     )
+
+
+def test_delete_skips_index_sync_for_unknown_id(monkeypatch):
+    import memory.memory_controller as mc_module
+
+    controller, _, _, db, _, _ = make_controller(monkeypatch)
+    db.delete = lambda mem_id: False
+
+    synced = []
+    monkeypatch.setattr(
+        mc_module, "sync_indexes_after_delete", lambda system, mem_id: synced.append(mem_id)
+    )
+
+    result = controller.delete(42)
+
+    require(result is False, f"Unexpected delete result: {result}")
+    require(synced == [], f"Index sync ran for an unknown ID: {synced}")

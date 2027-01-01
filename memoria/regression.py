@@ -37,7 +37,10 @@ def run():
             json={"text": test["text"]},
         )
 
-        assert response.status_code == 200
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Regression request failed: HTTP {response.status_code}"
+            )
         created_texts.append(test["text"])
 
         # QUERY
@@ -46,7 +49,10 @@ def run():
             json={"text": test["query"]},
         )
 
-        assert response.status_code == 200
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Regression request failed: HTTP {response.status_code}"
+            )
 
         data = response.json()
         results = data.get("results", [])

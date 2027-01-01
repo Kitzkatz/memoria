@@ -46,9 +46,11 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+from cache.pickle_integrity import verify_pickle, write_checksum
 from core.logger import debug, info
 from shared.memory_interface import MemoryInterface
 from benchmark.batch_loader import BatchLoader
+from benchmark.worker_modes import apply_mode, mode_requires_dense, mode_is_sparse_only, refresh_graph
 from benchmark.result_formatter import (
     build_record,
     build_output,
@@ -59,7 +61,7 @@ from ranking.adaptive_weighter import adaptive_weighter_pipeline
 
 
 # Increment only when cached DB/index structures become incompatible.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # ================================================================
 # TOGGLE EVIDENCE CORRECTION
@@ -367,78 +369,16 @@ def check_retrieval(
 # ================================================================
 
 def clear_db_fast(controller):
-    """
-    Fast database reset between isolated LoCoMo conversations.
-    """
-
-    db = controller.system.db
-
-    if hasattr(db, "conn") and hasattr(
-        db.conn,
-        "conn",
-    ):
-        conn = db.conn.conn
-
-    else:
-        conn = getattr(
-            db,
-            "conn",
-            None,
-        )
-
-        if conn is None:
-            raise AttributeError(
-                "No connection found on db object"
-            )
-
-    conn.execute(
-        "PRAGMA foreign_keys = OFF"
-    )
-
-    tables = conn.execute(
-        """
-        SELECT name
-        FROM sqlite_master
-        WHERE type='table'
-          AND name NOT LIKE 'sqlite_%'
-        """
-    ).fetchall()
-
-    for (table_name,) in tables:
-
-        conn.execute(
-            f'DELETE FROM "{table_name}"'
-        )
-
-        # sqlite_sequence does not exist for every database schema.
-        try:
-            conn.execute(
-                """
-                DELETE FROM sqlite_sequence
-                WHERE name=?
-                """,
-                (table_name,),
-            )
-        except sqlite3.OperationalError:
-            pass
-
-    conn.execute(
-        "PRAGMA foreign_keys = ON"
-    )
-
-    conn.commit()
-
-    controller.system.vector_store.reset()
-    controller.system.embedding_cache.clear()
-
-    debug("[LoCoMo] DB cleared.")
+    """Reset the active LoCoMo corpus and every derived retrieval index."""
+    from benchmark.scope import clear_scope_state
+    return clear_scope_state(controller, label="LoCoMo")
 
 
 # ================================================================
 # INDEX REBUILD
 # ================================================================
 
-def rebuild_indices_from_db(system):
+def rebuild_indices_from_db(system, include_bm25=True):
     """
     Rebuild secondary indexes from the currently loaded DB.
 
@@ -452,7 +392,17 @@ def rebuild_indices_from_db(system):
     ):
         system.inverted_index.build()
 
-    rebuild_bm25_from_db(system)
+    if include_bm25:
+        rebuild_bm25_from_db(system)
+
+    # Optional indexes (FTS5, second-embedder vectors) live inside the DB file;
+    # make sure a DB loaded from an older cache has them (no-op unless enabled).
+    temporal = getattr(system, "temporal_index", None)
+    if temporal is not None:
+        temporal.build()
+
+    from retrieval.index_hooks import prepare_active_database
+    prepare_active_database(system)
 
 
 def rebuild_bm25_from_db(system):
@@ -529,6 +479,7 @@ def save_bm25_cache(
             },
             f,
         )
+    write_checksum(cache_path)
 
 
 def load_bm25_cache(
@@ -541,30 +492,19 @@ def load_bm25_cache(
 
     try:
 
+        verify_pickle(cache_path)
         with open(cache_path, "rb") as f:
             data = pickle.load(f)
 
-        bm25_ranker.corpus = data[
-            "corpus_tokens"
-        ]
-
-        bm25_ranker.doc_ids = data[
-            "doc_ids"
-        ]
-
-        bm25_ranker.idf = data[
-            "idf"
-        ]
-
-        bm25_ranker.avg_doc_length = data[
-            "avg_doc_length"
-        ]
-
-        if "k1" in data:
-            bm25_ranker.k1 = data["k1"]
-
-        if "b" in data:
-            bm25_ranker.b = data["b"]
+        if callable(getattr(bm25_ranker, "load_state", None)):
+            bm25_ranker.load_state(data)
+        else:
+            bm25_ranker.corpus = data["corpus_tokens"]
+            bm25_ranker.doc_ids = data["doc_ids"]
+            bm25_ranker.idf = data["idf"]
+            bm25_ranker.avg_doc_length = data["avg_doc_length"]
+            if "k1" in data: bm25_ranker.k1 = data["k1"]
+            if "b" in data: bm25_ranker.b = data["b"]
 
         return True
 
@@ -615,9 +555,23 @@ def get_cached_version(
         return 0
 
 
+def get_cached_metadata(db_path: Path) -> dict[str, str]:
+    """Read cache identity metadata without trusting filename-only identity."""
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute("SELECT key, value FROM cache_meta").fetchall()
+        return {str(key): str(value) for key, value in rows}
+    except Exception:
+        return {}
+
+
 def set_cached_version(
     db_path: Path,
     version: int,
+    *,
+    dataset_hash: str | None = None,
+    embedding_model: str | None = None,
+    embedding_dimension: int | None = None,
 ):
     try:
 
@@ -636,14 +590,16 @@ def set_cached_version(
             """
         )
 
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO cache_meta
-                (key, value)
-            VALUES
-                ('version', ?)
-            """,
-            (str(version),),
+        metadata = {"version": str(version)}
+        if dataset_hash is not None:
+            metadata["dataset_hash"] = str(dataset_hash)
+        if embedding_model is not None:
+            metadata["embedding_model"] = str(embedding_model)
+        if embedding_dimension is not None:
+            metadata["embedding_dimension"] = str(int(embedding_dimension))
+        cursor.executemany(
+            "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
+            list(metadata.items()),
         )
 
         conn.commit()
@@ -739,6 +695,18 @@ def build_record_with_metadata(
 # MAIN
 # ================================================================
 
+def build_faiss_from_texts(controller, texts, mem_ids):
+    """Rebuild dense vectors for already-stored memories (DB cache hit, FAISS miss)."""
+    if len(texts) != len(mem_ids):
+        raise RuntimeError(f"DB/text count mismatch: {len(mem_ids)} ids vs {len(texts)} texts")
+    extractor = controller.system.extractor
+    normalized = [extractor.extract(text).normalized_text for text in texts]
+    vectors = controller.system.embedder.embed_many(normalized)
+    controller.system.vector_store.store_many(mem_ids, vectors, persist=False)
+    controller.system.embedding_cache.add_many(mem_ids, vectors)
+    return vectors
+
+
 def main():
 
     import argparse
@@ -799,6 +767,14 @@ def main():
         default="cache/faiss_indices",
     )
 
+    # choices=ALL_MODE_NAMES remain supported; custom worker: and workers: forms are additive.
+    parser.add_argument(
+        "--retrieval-mode",
+        default=None,
+        help=("Built-in mode, worker:<name>, or "
+              "workers:<name1,name2,...>. Default: configured WORKERS_TO_USE."),
+    )
+
     parser.add_argument(
         "--rebuild-cache",
         action="store_true",
@@ -818,6 +794,9 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.skip_embedding and mode_requires_dense(args.retrieval_mode, include_standard=True, settings=settings):
+        parser.error("--skip-embedding cannot be used with a mode that requires dense embeddings")
+    skip_embeddings = bool(args.skip_embedding or mode_is_sparse_only(args.retrieval_mode, settings=settings))
 
     # ------------------------------------------------------------
     # Dataset
@@ -853,10 +832,8 @@ def main():
         f"conversations loaded"
     )
 
-    print(
-        "[LoCoMo] Dataset checksum: "
-        f"{compute_checksum(dataset_path)}"
-    )
+    dataset_hash = compute_checksum(dataset_path)
+    print(f"[LoCoMo] Dataset checksum: {dataset_hash}")
 
     # ============================================================
     # LOAD EVIDENCE CORRECTIONS FROM ERRORS.JSON
@@ -867,7 +844,7 @@ def main():
     broken_question_ids = set()
     if APPLY_EVIDENCE_CORRECTIONS and errors_path.exists():
         try:
-            with open(errors_path, "r") as f:
+            with open(errors_path, "r", encoding="utf-8") as f:
                 errors_data = json.load(f)
                 for error in errors_data:
                     cited = error.get("cited_evidence", [])
@@ -910,8 +887,31 @@ def main():
 
     # ============================================================
 
+    # Keep the active runtime and all persistent sidecars inside this
+    # benchmark's cache root, never in the user's default Memoria database.
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    settings.DB_PATH = str(cache_dir / "active.sqlite")
+    settings.VECTOR_INDEX_PATH = str(cache_dir / "active.faiss")
+    settings.CACHE_PATH = str(cache_dir / "active_embedding_cache.pkl")
+    settings.QUERY_HISTORY_PERSIST_PATH = str(cache_dir / "query_history.json")
+    settings.FEEDBACK_PERSIST_PATH = str(cache_dir / "feedback_data.json")
+    settings.RELEVANCE_PERSIST_PATH = str(cache_dir / "relevance_data.json")
+
     # Large benchmark context budget.
     settings.CONTEXT_TOKEN_BUDGET = 10000
+
+    # Workers are registered when MemoryInterface initializes, so the mode
+    # must be applied first. Without --retrieval-mode the configured
+    # WORKERS_TO_USE is used unchanged (previous behaviour).
+    if args.retrieval_mode:
+        try:
+            applied = apply_mode(settings, args.retrieval_mode, include_standard=True)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not applied:
+            parser.error(f"Unknown retrieval mode: {args.retrieval_mode}")
+        print(f"[LoCoMo] Retrieval mode: {args.retrieval_mode}")
 
     memory = MemoryInterface()
     loader = BatchLoader(memory)
@@ -951,15 +951,6 @@ def main():
     # ------------------------------------------------------------
     # Cache directory
     # ------------------------------------------------------------
-
-    cache_dir = Path(
-        args.cache_dir
-    )
-
-    cache_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
 
     # ------------------------------------------------------------
     # Benchmark state
@@ -1044,28 +1035,23 @@ def main():
                 )
             )
 
-            if cached_version != CACHE_VERSION:
-
+            cached_meta = get_cached_metadata(db_cache_path)
+            expected_model = str(getattr(settings, "EMBEDDING_MODEL", ""))
+            expected_dim = str(int(getattr(settings, "VECTOR_DIM", 0)))
+            cache_identity_valid = (
+                cached_version == CACHE_VERSION
+                and cached_meta.get("dataset_hash") == dataset_hash
+                and cached_meta.get("embedding_model") == expected_model
+                and cached_meta.get("embedding_dimension") == expected_dim
+            )
+            if not cache_identity_valid:
                 print(
-                    "    Cache version mismatch "
-                    f"({cached_version} != "
-                    f"{CACHE_VERSION}), "
-                    "rebuilding..."
+                    "    Cache identity/version mismatch; rebuilding conversation cache..."
                 )
-
                 rebuild = True
-
-                db_cache_path.unlink(
-                    missing_ok=True
-                )
-
-                faiss_cache_path.unlink(
-                    missing_ok=True
-                )
-
-                bm25_cache_path.unlink(
-                    missing_ok=True
-                )
+                db_cache_path.unlink(missing_ok=True)
+                faiss_cache_path.unlink(missing_ok=True)
+                bm25_cache_path.unlink(missing_ok=True)
 
         db_cache_exists = (
             db_cache_path.exists()
@@ -1088,6 +1074,11 @@ def main():
         store_time = 0.0
         count = 0
 
+        # A cold scope must never inherit rows or derived indexes from the
+        # previous conversation (which may have been restored from cache).
+        if not db_cache_exists:
+            clear_db_fast(controller)
+
         # ========================================================
         # LOAD DB CACHE (CORRECT CONNECTION HANDLING)
         # ========================================================
@@ -1104,28 +1095,15 @@ def main():
             try:
                 db = controller.system.db
 
-                # Close existing connection if possible (direct _conn)
-                if hasattr(db, '_conn') and db._conn is not None:
-                    db._conn.close()
-
-                # Copy the cache file
-                shutil.copy2(
-                    str(db_cache_path),
-                    settings.DB_PATH,
-                )
-
-                # Reconnect using DBConnection (as in LongMemEval)
-                from db.connection import DBConnection
-                db._conn = DBConnection()
+                from benchmark.scope import restore_database_snapshot
+                restore_database_snapshot(controller, db_cache_path, settings)
 
                 # Rebuild indices and vector store
-                rebuild_indices_from_db(controller.system)
+                # BM25 is restored (or rebuilt) from its own cache below.
+                rebuild_indices_from_db(controller.system, include_bm25=False)
 
-                # Rebuild temporal index (if present)
-                if hasattr(controller.system, 'temporal_index'):
-                    controller.system.temporal_index.build()
-
-                controller.system.vector_store.reset()
+                # restore_database_snapshot resets vector and embedding caches;
+                # rebuild_indices_from_db refreshes temporal/FTS5 state.
                 skip_db_insert = True
 
                 print(
@@ -1213,7 +1191,7 @@ def main():
 
         if (
             faiss_cache_exists
-            and not args.skip_embedding
+            and not skip_embeddings
             and skip_db_insert
         ):
 
@@ -1245,10 +1223,21 @@ def main():
                     flush=True,
                 )
 
-                skip_db_insert = False
                 skip_embedding_build = False
                 faiss_cache_exists = False
+
+        # A valid DB cache can outlive a missing/corrupt FAISS cache. Rebuild
+        # vectors from that DB instead of discarding and re-ingesting it.
+        if skip_db_insert and not skip_embeddings and not faiss_cache_exists:
+            rows = controller.system.db.fetch_all()
+            mem_ids = [row["id"] for row in rows]
+            if len(mem_ids) != haystack_mem_count:
                 clear_db_fast(controller)
+                skip_db_insert = False
+            else:
+                build_faiss_from_texts(controller, texts, mem_ids)
+                controller.system.vector_store.save_to_file(str(faiss_cache_path))
+                skip_embedding_build = True
 
         # ========================================================
         # STORE
@@ -1262,7 +1251,7 @@ def main():
                 texts,
                 metadatas=metadatas,
                 batch_size=args.batch_size,
-                skip_embedding=args.skip_embedding,
+                skip_embedding=skip_embeddings,
                 parallel_extract=not args.no_parallel,
                 max_workers=args.workers,
                 skip_embedding_build=skip_embedding_build,
@@ -1288,14 +1277,15 @@ def main():
 
                 try:
 
-                    shutil.copy2(
-                        settings.DB_PATH,
-                        str(db_cache_path),
-                    )
+                    from benchmark.scope import snapshot_database
+                    snapshot_database(controller, db_cache_path)
 
                     set_cached_version(
                         db_cache_path,
                         CACHE_VERSION,
+                        dataset_hash=dataset_hash,
+                        embedding_model=str(getattr(settings, "EMBEDDING_MODEL", "")),
+                        embedding_dimension=int(getattr(settings, "VECTOR_DIM", 0)),
                     )
 
                     print(
@@ -1318,7 +1308,7 @@ def main():
 
                 if (
                     not skip_embedding_build
-                    and not args.skip_embedding
+                    and not skip_embeddings
                 ):
 
                     print(
@@ -1372,6 +1362,14 @@ def main():
 
             count = haystack_mem_count
             store_time = 0.0
+
+        # Graph-backed workers must read THIS conversation's graph, not the
+        # previous one's (cache restores do not mark it dirty).
+        refresh_graph(
+            controller.system,
+            list(original_workers),
+            getattr(settings, "DUAL_PASS_BASE", "hydra"),
+        )
 
         # ========================================================
         # QUESTIONS

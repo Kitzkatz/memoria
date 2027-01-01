@@ -68,12 +68,30 @@ class Router:
         """Return the workers to use for a memory type."""
         return self.route(memory_type)["workers"]
 
+    def resolve_workers(self, memory_type: str, configured_workers=None) -> list:
+        """Resolve the ordered worker names for one query.
+
+        An explicit configured list (WORKERS_TO_USE) takes precedence,
+        preserving the existing global override. Otherwise use the route's
+        worker list. The router returns names only; registration and execution
+        remain scheduler responsibilities.
+        """
+        allow_override = bool(
+            getattr(settings, "ROUTING_MATRIX_OVERRIDE", True)
+        )
+        selected = (
+            configured_workers
+            if configured_workers is not None and allow_override
+            else self.get_workers(memory_type)
+        )
+        return list(dict.fromkeys(str(name) for name in selected if str(name).strip()))
+
     def get_graph_depth(self, memory_type: str) -> int:
         """Return the graph depth for a memory type."""
         return self.route(memory_type)["graph_depth"]
 
     def get_fallback_pools(self, memory_type: str) -> list:
-        """Return the fallback pools for a memory type."""
+        """Return declared fallback pools for diagnostics and external callers."""
         return self.route(memory_type).get("fallback_pools", [])
 
     def get_entity_required(self, memory_type: str) -> bool:

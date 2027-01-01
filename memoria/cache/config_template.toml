@@ -6,6 +6,8 @@
 #       ↓
 #   this file
 #       ↓
+#   ordered CONFIG_PROFILES overlays
+#       ↓
 #   MEMORY_* environment variables
 #
 # Edit this file to permanently configure Memoria.
@@ -16,6 +18,17 @@
 #   Linux:   ~/.config/memoria/config.toml
 #   macOS:   ~/Library/Application Support/memoria/config.toml
 #   Windows: %LOCALAPPDATA%\memoria\config.toml
+
+
+# -------------------------
+# System-wide Settings Profiles
+# -------------------------
+# Profiles live in config_profiles/ and can compose in order.
+# Later profiles override only settings they explicitly define.
+# Available: bulk_ingest, onnx_embedder, sqlite_zstd
+# Example: ["bulk_ingest", "onnx_embedder"]
+
+CONFIG_PROFILES = []
 
 
 # -------------------------
@@ -32,11 +45,13 @@ CACHE_PATH = "cache/embedding_cache.pkl"
 # -------------------------
 
 EMBEDDING_MODEL = "memory/models/all-MiniLM-L6-v2"
-CHAT_TEMPLATE_DIR = "chat_templates"
+CHAT_TEMPLATE_DIR = "memory/chat_templates"
 CHAT_TEMPLATE_FILE = "llama3.txt"
 VECTOR_DIM = 384
 
 CHAT_MODEL = "mistral"
+# Ask the LLM to enrich every stored memory (needs the server below; slows ingestion).
+LLM_ENRICHMENT = false
 LLM_URL = "http://localhost:8080"
 LLM_ENDPOINT = "/v1/completions"
 LLM_MAX_TOKENS = 256
@@ -51,6 +66,7 @@ LLM_STOP_TOKENS = ["<|eot_id|>"]
 
 TOP_K = 5000
 TOP_N = 550
+QUERY_RESULTS_LIMIT = 100
 
 GRAPH_TOP_K = 50
 GRAPH_SEARCH_LIMIT = 200
@@ -68,6 +84,8 @@ SYNONYM_PATH = "retrieval/synonyms.json"
 USE_INVERTED_INDEX = true
 USE_PHRASE_SEARCH = true
 USE_BM25 = true
+DEFER_BM25_BUILD = false
+DEFER_FTS5_BUILD = false
 USE_FUSION = true
 USE_TEMPORAL_WORKER = false
 
@@ -85,6 +103,132 @@ USE_CASE_FOLDING = true
 
 WORKERS_TO_USE = ["fusion"]
 
+# Query-time lexical profiles (separate from system-wide CONFIG_PROFILES).
+RETRIEVAL_PROFILES = []   # e.g. ["change_of_control"]; see docs/retrieval_extensions.md
+
+
+# -------------------------
+# Truncation + chunking (defaults = previous behaviour)
+# TEXT_TRUNCATION_STAGES: [] none | ["pre"] | ["post"] | ["pre", "post"]
+# -------------------------
+
+TEXT_TRUNCATION_STAGES = []
+TRUNCATION_UNIT = "words"
+PRE_TRUNCATION_MAX = 256
+POST_TRUNCATION_MAX = 400
+POST_TRUNCATION_ELLIPSIS = "..."
+CHUNKING_ENABLED = false
+CHUNK_SIZE = 200
+CHUNK_OVERLAP = 40
+CHUNK_MIN_UNITS = 20
+CHUNK_MAX_PER_MEMORY = 64
+CHUNK_SEARCH_OVERSAMPLE = 4
+
+
+# -------------------------
+# Hydra early fusion (add "hydra" to WORKERS_TO_USE, e.g. ["hydra"])
+# -------------------------
+
+HYDRA_DENSE_WEIGHT = 0.5
+HYDRA_SPARSE_WEIGHT = 0.5
+HYDRA_GRAPH_WEIGHT = 0.25
+HYDRA_NORMALIZATION = "max"
+HYDRA_DENSE_SCORE = "inverse_distance"
+HYDRA_SOURCE_LIMIT_FACTOR = 2
+HYDRA_SECOND_PASS_ENABLED = true
+HYDRA_DIAGNOSTIC_TOP_N = 10
+SECOND_PASS_POOL = 50
+SECOND_PASS_ALPHA = 0.35
+SECOND_PASS_MIN_KEEP = 10
+SECOND_PASS_MIN_COVERAGE = 0.0
+
+
+# -------------------------
+# FTS5 lexical workers
+# (add "fts5_fusion" or "fts5_hydra" to WORKERS_TO_USE)
+# -------------------------
+
+FTS5_PRUNE_COMMON_TERMS = false
+FTS5_PRUNE_DF_RATIO = 0.5
+
+
+# -------------------------
+# Dual-pass worker
+# -------------------------
+# Base fuser first, then an optional second (domain) embedder filters and
+# lightly re-ranks the base pool. With SECOND_EMBEDDER_PATH unset the worker
+# is a transparent pass-through of DUAL_PASS_BASE. This is experimental and
+# has not been tested yet.
+# -------------------------
+
+# SECOND_EMBEDDER_PATH = "memory/models/your-domain-model"
+SECOND_EMBEDDER_DEVICE = "cpu"
+SECOND_EMBEDDER_BATCH_SIZE = 8
+SECOND_EMBEDDER_MAX_CHARS = 2000
+# SECOND_EMBEDDER_MAX_SEQ_LENGTH = 256
+SECOND_EMBEDDER_QUERY_PREFIX = ""
+SECOND_EMBEDDER_DOC_PREFIX = ""
+SECOND_EMBEDDER_NORMALIZE = true
+SECOND_EMBEDDER_TEXT_FIELD = "text"
+
+DUAL_PASS_BASE = "hydra"
+DUAL_PASS_POOL = 40
+DUAL_PASS_ALPHA = 0.35
+DUAL_PASS_MIN_SIM = 0.0
+DUAL_PASS_MIN_REL_SIM = 0.0
+DUAL_PASS_MIN_KEEP = 10
+DUAL_PASS_PROTECT_TOP = 3
+DUAL_PASS_MAX_NEW_EMBEDS = 64
+DUAL_PASS_SKIP_BASE_LEAD = 0.0
+DUAL_PASS_PRECOMPUTE = false
+DUAL_PASS_QUERY_CACHE_SIZE = 256
+FTS5_MAX_QUERY_TERMS = 64
+
+
+# -------------------------
+# Per-source diagnostics
+# -------------------------
+
+SOURCE_DIAGNOSTICS_ENABLED = true
+SOURCE_DIAGNOSTICS_TOP_K = 5
+
+# Optional ceiling (ms) on query retrieval; sources still running are dropped
+# for that query and shown as pending. 0 (or negative) disables the ceiling;
+# TOML has no null, and MEMORY_QUERY_RETRIEVAL_DEADLINE_MS also accepts "none".
+# Benchmarks should set 0 so results don't depend on machine speed.
+QUERY_RETRIEVAL_DEADLINE_MS = 125
+
+# When the deadline is hit, also cancel sources that have not started yet.
+QUERY_CANCEL_PENDING = false
+
+# Detect the memory type of a query and route its signals accordingly.
+USE_TYPE_DETECTION = true
+
+# Server access (bind rules, MEMORIA_API_KEY, MEMORIA_ALLOWED_HOSTS, MEMORIA_INGEST_ROOTS) is set with
+# environment variables, not in this file. See Security.md.
+#
+# HTTP API: CORS is off by default. Credentials are only sent when CORS_ORIGINS
+# lists explicit origins (not "*").
+ENABLE_CORS = false
+CORS_ORIGINS = ["*"]
+
+# Pickle caches carry a SHA-256 sidecar verified before loading. Caches with no
+# sidecar are adopted on first load unless this is true.
+PICKLE_CHECKSUM_REQUIRED = false
+
+
+# -------------------------
+# Temporal worker upgrades (off by default)
+# -------------------------
+
+TEMPORAL_CONTENT_BLEND = 0.0
+TEMPORAL_KL_MU = 100.0
+TEMPORAL_BURST_ENABLED = false
+TEMPORAL_BURST_LINKAGE = "single"
+TEMPORAL_BURST_MIN_SIZE = 3
+TEMPORAL_BURST_DENSITY_RATIO = 2.0
+TEMPORAL_BURST_BOOST = 0.15
+
 
 # -------------------------
 # Cross-Encoder
@@ -101,11 +245,7 @@ CROSS_ENCODER_TOP_K = 10
 
 USE_ROUTING = true
 ROUTING_MATRIX_OVERRIDE = true
-ROUTING_FALLBACK_ENABLED = true
 
-RETRIEVAL_MIN_CANDIDATES = 550
-MIN_RETRIEVAL_SOURCES = 2
-RETRIEVAL_DEADLINE = 0.050
 
 
 # -------------------------
@@ -194,6 +334,8 @@ ENABLE_SIGNAL_REGISTRY = true
 # Ranking Weights
 # -------------------------
 
+# Maximum candidates loaded for the final ranking/response stage.
+RANKING_CANDIDATE_LIMIT = 200
 RANKING_SEMANTIC = 0.40
 RANKING_IMPORTANCE = 0.01
 RANKING_RECENCY = 0.01
@@ -239,8 +381,8 @@ CONSOLIDATE_INTERVAL = 3600
 # Feedback Loop
 # -------------------------
 
-FEEDBACK_WEIGHT = 0.08
 FEEDBACK_PERSIST_PATH = "feedback_data.json"
+RELEVANCE_PERSIST_PATH = "relevance_data.json"
 QUERY_HISTORY_PERSIST_PATH = "query_history.json"
 QUERY_HISTORY_MAX = 1000
 
@@ -269,7 +411,6 @@ CHAT_TEMPLATE = "llama3"
 
 CLI_DEFAULT_LIMIT = 3
 CLI_OUTPUT_FORMAT = "table"
-CLI_HISTORY_FILE = ".memory_history"
 CLI_SHOW_SCORES = true
 CLI_TABLE_WIDTH = 80
 
@@ -282,9 +423,121 @@ PLUGIN_ENABLED = true
 PLUGIN_DIR = "plugins"
 PLUGIN_AUTO_LOAD = true
 
-
 # Optional allowlist. When populated, only these plugins are enabled.
 PLUGIN_ENABLED_PLUGINS = []
 
 # Optional denylist. Denylist takes precedence over the allowlist.
 PLUGIN_DISABLED_PLUGINS = []
+
+
+# -------------------------
+# Advanced persistence, embedding backends, and dataset sharding
+# -------------------------
+
+# These settings are intentionally listed here even when their default
+# backend is disabled, so a clean install exposes the complete runtime API.
+DATASET_SHARD_ROOT = "dataset_shards"
+DATASET_SHARDING_ENABLED = false
+DATASET_SHARD_SIZE = 500000
+DATASET_SHARD_MAX_LOADED = 2
+DATASET_SHARD_PERSIST_MIN_MIB = 64
+DATASET_AUTO_ATTACH = true
+DATASET_SHARD_MERGE_MEMORY_RESERVE_MIB = 4096
+SHARD_AUTO_CONSOLIDATION = false
+SHARD_MANUAL_CONSOLIDATION = true
+# Automatic cleanup also needs SHARD_DELETION_ENABLED and SHARD_CLEANUP_CONFIRMATION = false.
+# It never removes Flat sources.
+SHARD_AUTO_CLEANUP = false
+# Permit removal of shard data at all.
+SHARD_DELETION_ENABLED = false
+SHARD_CLEANUP_CONFIRMATION = true
+# Working memory a consolidation step may add (MiB), its bounds, and what stays free.
+SHARD_MEMORY_CLAMP_MIB = 4096
+SHARD_MEMORY_CLAMP_MIN_MIB = 256
+SHARD_MEMORY_CLAMP_MAX_MIB = 0
+SHARD_MEMORY_HEADROOM_MIB = 1024
+SHARD_RUNTIME_CLAMP_ADJUSTMENT = true
+SHARD_MMAP = true
+SHARD_CONSOLIDATION_THREADS = 0
+# Codebook training sample; needs at least 39 x FAISS_NLIST vectors.
+SHARD_CODEBOOK_SAMPLE_SIZE = 1000000
+
+BULK_INGEST = false
+
+DB_COMPRESSION = "none"
+DB_ZSTD_LIBRARY = ""
+
+# Load indexes built by older versions without the embedding-model and checksum checks.
+# Only use it for indexes you know were built with the current embedding model:
+# a different model of the same dimension loads fine and returns wrong results.
+SKIP_INDEX_INTEGRITY_CHECK = false
+DB_ZSTD_RUN_VACUUM = true
+
+EMBEDDER_BACKEND = "torch"
+EMBEDDER_TORCH_THREADS = 4
+EMBEDDER_BATCH_SIZE = 256
+EMBEDDER_ONNX_THREADS = 4
+EMBEDDER_ONNX_INTER_OP_THREADS = 1
+EMBEDDER_ONNX_EXECUTION_MODE = "sequential"
+EMBEDDER_ONNX_MODEL = ""
+EMBEDDER_MAX_SEQ_LENGTH = 0
+EMBEDDER_ONNX_PATH = ""
+EMBEDDER_QUERY_CACHE_MAX_SIZE = 10000
+
+SECOND_EMBEDDER_PATH = ""
+SECOND_EMBEDDER_MAX_SEQ_LENGTH = 0
+
+FAISS_INDEX_TYPE = "flat"
+FAISS_NLIST = 4096
+FAISS_M = 96
+FAISS_NBITS = 8
+FAISS_NPROBE = 32
+FAISS_TRAIN_SAMPLE_SIZE = 200000
+FAISS_SAVE_EVERY = 100
+
+# -------------------------
+# Memory clamp (memclamp subsystem)
+# -------------------------
+# Defaults reproduce the original behaviour. Strategies: "meminfo", "cgroup",
+# "rss", "none", "external" (the adapter manages memory itself).
+MEMCLAMP_ENABLED = true
+MEMCLAMP_STRATEGY = "meminfo"
+MEMCLAMP_RESERVE_MIB = 0
+MEMCLAMP_ON_LOW = "raise"
+MEMCLAMP_WAIT_SECONDS = 900
+MEMCLAMP_POLL_SECONDS = 5
+MEMCLAMP_TRIM_AFTER_RELEASE = true
+MEMCLAMP_RSS_CAP_MIB = 0
+MEMCLAMP_BATCH_RESERVE_MIB = 0
+MEMCLAMP_ADAPTER_OVERRIDES = []
+
+# -------------------------
+# Pure FTS5 worker ("fts5_sparse" in WORKERS_TO_USE)
+# -------------------------
+FTSW_QUERY_MODE = "or"
+FTSW_LIMIT = 0
+FTSW_MAX_TERMS = 0
+
+# -------------------------
+# Distributed workflow (distributed subsystem)
+# -------------------------
+DIST_ENABLED = false
+DIST_COORDINATOR_URL = ""
+DIST_BIND_HOST = "127.0.0.1"
+DIST_BIND_PORT = 5200
+DIST_TOKEN = ""
+DIST_CHUNK_SIZE = 128
+DIST_LEASE_SECONDS = 120
+DIST_MAX_ATTEMPTS = 3
+DIST_FALLBACK_LOCAL = true
+DIST_MIN_WORKERS = 0
+
+# -------------------------
+# Performance accounting (perf subsystem: FLOPs / GOPS)
+# -------------------------
+PERF_ENABLED = true
+PERF_PEAK_GFLOPS = 0.0
+PERF_PEAK_GOPS = 0.0
+PERF_MODEL_CONFIG = ""
+PERF_TOKENS_PER_WORD = 1.3
+PERF_MAX_SEQ_LENGTH = 0

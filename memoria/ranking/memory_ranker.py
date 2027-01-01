@@ -22,8 +22,16 @@ class MemoryRanker:
             self.enable_diagnostics = enable_diagnostics
 
         # ---- Signal Registry Integration ----
-        self.registry = get_registry()
-        self.signal_router = SignalRouter(self.registry)
+        self.registry = (
+            get_registry()
+            if getattr(settings, "ENABLE_SIGNAL_REGISTRY", True)
+            else None
+        )
+        self.signal_router = (
+            SignalRouter(self.registry)
+            if self.registry is not None
+            else None
+        )
 
         # Fallback: keep default weights from routing matrix
         general_config = ROUTING_MATRIX.get("general", {})
@@ -36,7 +44,7 @@ class MemoryRanker:
     # Recency (PER-TYPE: different decay rates)
     # ---------------------------------
 
-    def recency_score(self, created_at, memory_type="general", decay_days=30):
+    def recency_score(self, created_at, memory_type="general", decay_days=None):
         """
         Per-type recency scoring:
         - Episodic: Fast decay (7 days) — events matter most when recent
@@ -47,7 +55,22 @@ class MemoryRanker:
         - General: Default decay (30 days)
         """
         try:
-            created = datetime.fromisoformat(created_at)
+            if decay_days is None:
+                decay_days = max(1, int(getattr(settings, "MEMORY_DECAY_DAYS", 30)))
+            if isinstance(created_at, datetime):
+                created = created_at
+            elif isinstance(created_at, str):
+                created = datetime.fromisoformat(
+                    created_at.replace("Z", "+00:00")
+                )
+            else:
+                return 0.5
+
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            else:
+                created = created.astimezone(timezone.utc)
+
             now = datetime.now(timezone.utc)
             age = max(0, (now - created).days)
 
@@ -174,11 +197,12 @@ class MemoryRanker:
 
         # Try registry
         try:
-            weights = self.signal_router.get_active_signals(memory_type)
-            if weights:
-                return weights
-        except Exception:
-            pass
+            if self.signal_router is not None:
+                weights = self.signal_router.get_active_signals(memory_type)
+                if weights:
+                    return weights
+        except Exception as exc:
+            debug(f"[RANKER] signal router failed, using fallback weights: {exc}")
 
         # Fallback: routing matrix
         routing_signals = query.metadata.get("routing_signals")
@@ -209,7 +233,11 @@ class MemoryRanker:
         skip_graph = memory_type in ["semantic", "general"] or weights.get("graph_distance", 0.0) <= 0.001
 
         t_semantic = time_module.perf_counter()
-        semantic = self.semantic_score(candidate.retrieval_score)
+        semantic_input = candidate.diagnostics.get(
+            "ranking_retrieval_score",
+            candidate.retrieval_score,
+        )
+        semantic = self.semantic_score(semantic_input)
         t_importance = time_module.perf_counter()
 
         importance = max(0.0, min(float(candidate.memory.importance), 1.0))
@@ -295,6 +323,10 @@ class MemoryRanker:
             + bm25 * weights.get("bm25", 0.0)
             + graph_dist * weights.get("graph_distance", 0.0)
         )
+
+        if not math.isfinite(score):
+            score = 0.0
+            candidate.diagnostics["invalid_base_score_replaced"] = True
 
         t_end = time_module.perf_counter()
 

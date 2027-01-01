@@ -170,7 +170,7 @@ def test_cli_version(monkeypatch, capsys):
     require(exc.value.code == 0, "Version command did not exit successfully")
 
     out = capsys.readouterr().out
-    require("Memoria v1.0" in out, "Version output missing")
+    require("Memoria v2.0.0" in out, "Version output missing")
 
 
 def test_cli_help(monkeypatch, capsys):
@@ -639,7 +639,7 @@ def test_cli_info(monkeypatch, capsys):
     out = capsys.readouterr().out
 
     for value in (
-        "Memoria v1.0",
+        "Memoria v2.0.0",
         "Database:",
         "Total memories: 2",
         "Embedding model:",

@@ -12,6 +12,9 @@ Keeps every subsystem talking to the same contract instead
 of directly to MemoryController.
 """
 
+import warnings
+
+from cache.config import settings
 from core.logger import debug, info
 from memory.memory_controller import MemoryController
 
@@ -185,7 +188,7 @@ class MemoryInterface:
         debug(f"[MemoryInterface] raw_chat: {prompt[:50]}...", category="interface")
         return self.controller.raw_chat(prompt)
 
-    def chat(self, prompt: str) -> str:
+    def chat(self, prompt: str, top_n=None, template=None, template_vars=None, auto_store=None) -> str:
         """
         Chat with the memory system – recalls relevant memories
         and generates a response using the configured LLM.
@@ -201,7 +204,12 @@ class MemoryInterface:
             LLM response.
         """
         debug(f"[MemoryInterface] chat: {prompt[:50]}...", category="interface")
-        return self.controller.chat(prompt)
+        # Auto-store has settings and switches but no implementation yet: say so, do not pretend.
+        if auto_store or (auto_store is None and getattr(settings, "AUTO_STORE_MEMORIES", False)):
+            warnings.warn("auto-store is not implemented; nothing from this chat is saved",
+                          RuntimeWarning, stacklevel=2)
+        options = {"top_n": top_n, "template": template, "template_vars": template_vars}
+        return self.controller.chat(prompt, **{k: v for k, v in options.items() if v is not None})
 
     # --------------------------------------------------
     # REFLECTION (V4 feature stub)

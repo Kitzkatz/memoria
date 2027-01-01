@@ -6,6 +6,7 @@ OPTIMIZED: Only builds full response for top N candidates.
 """
 
 from core.logger import debug
+from ingestion.text_policy import served_text, truncation_stages
 
 # How many results to return to the user
 DEFAULT_RESULTS_LIMIT = 10
@@ -53,13 +54,25 @@ def build_response(results, limit: int = DEFAULT_RESULTS_LIMIT):
     """
     response = []
 
+    # "post" truncation shortens what is served; stored text is untouched.
+    serve_truncated = "post" in truncation_stages()
+
     # Only iterate over what we need
     for rank, candidate in enumerate(results[:limit], start=1):
-        response.append({
+        text = candidate.memory.text
+        normalized_text = candidate.memory.normalized_text
+        was_truncated = False
+
+        if serve_truncated:
+            text, was_truncated = served_text(text)
+            if normalized_text:
+                normalized_text, _ = served_text(normalized_text)
+
+        item = {
             "rank": rank,
             "id": _clean_value(candidate.memory.id),
-            "text": candidate.memory.text,
-            "normalized_text": candidate.memory.normalized_text,
+            "text": text,
+            "normalized_text": normalized_text,
             "memory_type": candidate.memory.memory_type,
             "importance": _clean_value(candidate.memory.importance),
             "distance": _clean_value(candidate.distance),
@@ -76,7 +89,12 @@ def build_response(results, limit: int = DEFAULT_RESULTS_LIMIT):
             "diagnostics": _clean_value(candidate.diagnostics),
             "mmr_score": _clean_value(candidate.mmr_score),
             "diversity": _clean_value(candidate.diversity_score),
-        })
+        }
+
+        if was_truncated:
+            item["text_truncated"] = True
+
+        response.append(item)
 
     return response
 

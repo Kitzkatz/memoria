@@ -7,7 +7,8 @@ All the messy dependency setup, extracted from __init__.
 import numpy as np
 
 from cache.config import settings
-from core.logger import debug
+from core.logger import debug, error
+from ingestion.text_policy import reembed_rows
 
 from memory.feedback import FeedbackLoop
 from memory.query_history import QueryHistory
@@ -29,6 +30,7 @@ from retrieval.query_processor import QueryProcessor
 from retrieval.shard_manager import ShardManager
 from retrieval.inverted_index import InvertedIndex
 from retrieval.query_expander import QueryExpander
+from retrieval.profiles import load_profiles
 
 from graph.search import GraphSearch
 from graph.edge_store import EdgeStore
@@ -42,6 +44,7 @@ from cache.embedding_cache import EmbeddingCache
 from blackboard.consolidator import Consolidator
 from blackboard.core import Blackboard
 from blackboard.scheduler import Scheduler
+from blackboard.worker_plugins import load_worker_plugins
 from blackboard.workers import (
     FAISSWorker,
     BM25Worker,
@@ -55,6 +58,7 @@ from blackboard.temporal import (
     TemporalWorker,
     TemporalIndex,
 )
+from blackboard.hydra import HydraFusionWorker, SecondPassWorker
 
 from routing import Router
 
@@ -75,9 +79,43 @@ def initialize_components(system, db, vector_store, embedder, entity_store, llm=
 
     system.scorer = ImportanceScorer()
     system.embedding_cache = EmbeddingCache()
+
+    # A corrupt/incompatible FAISS file was replaced by an empty index in
+    # VectorStore._load(); repopulate it from the DB and embedding cache.
+    if getattr(vector_store, "needs_rebuild", False):
+        try:
+            vector_store.rebuild_from_db(db, system.embedding_cache)
+            vector_store.needs_rebuild = False
+        except Exception as e:
+            error(f"[FAISS] automatic rebuild from cached vectors failed: {e}")
+
+            # Cached vectors are missing or the wrong dimension (e.g. the
+            # embedding model changed): re-embed from the DB instead.
+            if not getattr(embedder, "skip", False) and hasattr(vector_store, "replace_all"):
+                try:
+                    (
+                        ids, vectors, chunk_vectors, cache_ids, cache_vectors,
+                    ) = reembed_rows(embedder, db.fetch_all())
+                    if chunk_vectors:
+                        vector_store.replace_all(
+                            ids, vectors, chunk_vectors=chunk_vectors
+                        )
+                    else:
+                        vector_store.replace_all(ids, vectors)
+                    system.embedding_cache.add_many(cache_ids, cache_vectors)
+                    debug(f"[FAISS] re-embedded {len(ids)} memories after failed cache rebuild")
+                except Exception as e2:
+                    error(f"[FAISS] re-embed rebuild failed; index is incomplete "
+                          f"(needs_rebuild stays set): {e2}")
+            else:
+                error("[FAISS] index is incomplete; run POST /maintenance/rebuild_index")
+
     system.query_processor = QueryProcessor()
     system.query_expander = QueryExpander()
     system.router = Router()
+    system.retrieval_profiles = load_profiles(
+        getattr(settings, "RETRIEVAL_PROFILES", [])
+    )
     system.auto_store = AutoStore(system)
 
     debug(
@@ -143,6 +181,8 @@ def initialize_components(system, db, vector_store, embedder, entity_store, llm=
         auto_start=getattr(settings, "PRUNE_AUTO_START", False),
     )
 
+    system.pruner.system = system
+
     debug(
         f"MemoryPruner initialized "
         f"(threshold={system.pruner.threshold}, "
@@ -166,7 +206,7 @@ def initialize_components(system, db, vector_store, embedder, entity_store, llm=
     # ---- Relevance Manager ----
     system.relevance_manager = RelevanceManager(
         db,
-        persist_path="relevance_data.json",
+        persist_path=getattr(settings, "RELEVANCE_PERSIST_PATH", "relevance_data.json"),
     )
 
     # ---- Feedback Loop ----
@@ -229,41 +269,34 @@ def initialize_components(system, db, vector_store, embedder, entity_store, llm=
             system.scheduler.plugin_manager = system.plugin_manager
 
 
-def _build_tfidf(db):
-    """Build TF/IDF from existing memories."""
-    tfidf = TFIDF()
-    corpus_tokens = []
+def _build_tfidf(db, per_type_limit: int = 5000, target=None):
+    """Build a bounded, deterministic TF-IDF sample without loading the DB.
 
-    mem_types = [
-        "semantic",
-        "episodic",
-        "procedural",
-        "code",
-        "science",
-    ]
-
+    A full fetch_all() here is catastrophic for large corpora (tens of millions of
+    records). The per-type cap preserves useful corpus statistics while keeping
+    startup memory bounded independently of total database size.
+    """
+    tfidf = target if target is not None else TFIDF()
+    token_rows = []
+    mem_types = (
+        "general", "semantic", "episodic", "procedural", "code", "science", "relevance",
+    )
     for mem_type in mem_types:
-        rows = db.fetch_many_by_type(
-            mem_type,
-            limit=5000,
-        )
-
-        for row in rows:
-            tokens = row.get("tokens", [])
-
-            if tokens:
-                corpus_tokens.append(tokens)
-
-    if corpus_tokens:
-        tfidf.build(corpus_tokens)
-        debug(
-            f"TF/IDF built on "
-            f"{len(corpus_tokens)} memories"
-        )
-        return tfidf
-
-    debug("TF/IDF: No memories found, skipping")
-    return None
+        try:
+            token_rows.extend(
+                row for row in db.fetch_many_by_type(mem_type, limit=per_type_limit)
+                if row.get("tokens")
+            )
+        except Exception as exc:
+            # General memories use the main table; old DB schemas may not have
+            # every typed shadow table. Missing optional types are harmless.
+            debug(f"[TF-IDF] Could not sample {mem_type} memories: {exc}")
+    tfidf.build(
+        [row["tokens"] for row in token_rows],
+        doc_ids=[row["id"] for row in token_rows],
+    )
+    debug(f"TF/IDF built on {len(token_rows)} sampled memories")
+    return tfidf
 
 
 def _init_blackboard(system, db, vector_store):
@@ -278,16 +311,39 @@ def _init_blackboard(system, db, vector_store):
     system.use_blackboard = use_blackboard
     system.bm25_ranker = None
     system.inverted_index = None
+    system.temporal_index = None
     system.blackboard = None
     system.scheduler = None
+    selected_workers = set(getattr(settings, "WORKERS_TO_USE", []) or [])
+    dual_base = str(getattr(settings, "DUAL_PASS_BASE", "hydra"))
+    needs_bm25 = bool(selected_workers.intersection({"bm25", "fusion", "hydra"})) or (
+        "dual_pass" in selected_workers and not dual_base.startswith("fts5_")
+    )
+    if needs_bm25 and getattr(settings, "USE_BM25", False) and not getattr(settings, "USE_INVERTED_INDEX", False):
+        raise RuntimeError("BM25 retrieval requires USE_INVERTED_INDEX=True for candidate generation; use an fts5_* mode for disk-resident sparse retrieval instead.")
 
     system.consolidator = Consolidator(
         db,
         vector_store,
         system.embedding_cache,
     )
+    system.consolidator.system = system
 
     if not use_blackboard:
+        legacy_names = {
+            "faiss", "bm25", "graph", "phrase", "attribute", "fusion", "temporal"
+        }
+        selected_plugins = [
+            name for name in getattr(settings, "WORKERS_TO_USE", [])
+            if name not in legacy_names
+        ]
+        if selected_plugins:
+            raise RuntimeError(
+                "New retrieval worker plugins require USE_BLACKBOARD=True; "
+                f"selected plugins: {selected_plugins}"
+            )
+        if getattr(settings, "CONSOLIDATE_AUTO", False):
+            system.consolidator.start_auto()
         return
 
     blackboard = Blackboard()
@@ -299,12 +355,14 @@ def _init_blackboard(system, db, vector_store):
     if getattr(settings, "USE_BM25", False):
         bm25_ranker = BM25()
 
-        indexed = bm25_ranker.build_from_memories(db.fetch_all())
-
-        debug(
-            f"BM25 built on "
-            f"{indexed} memories"
-        )
+        if not getattr(settings, "DEFER_BM25_BUILD", False):
+            indexed = bm25_ranker.build_from_memories(db.fetch_all())
+            debug(
+                f"BM25 built on "
+                f"{indexed} memories"
+            )
+        else:
+            debug("BM25 construction deferred to the adapter/cache loader")
 
     # ---- Build inverted index ----
     inverted_index = None
@@ -356,6 +414,7 @@ def _init_blackboard(system, db, vector_store):
     # ---- Phrase worker ----
     if (
         getattr(settings, "USE_INVERTED_INDEX", False)
+        and getattr(settings, "USE_PHRASE_SEARCH", True)
         and inverted_index
     ):
         phrase_worker = PhraseWorker(inverted_index)
@@ -400,13 +459,32 @@ def _init_blackboard(system, db, vector_store):
             "FusionWorker skipped: "
             "BM25 is not available"
         )
-        # ---- Temporal worker ----
+
+    # ---- Hydra early-fusion + second-pass workers ----
+    # Always registered (cheap); only used when "hydra" / "second_pass"
+    # appear in WORKERS_TO_USE or the task is submitted explicitly.
+    second_pass_worker = SecondPassWorker(db)
+    hydra_worker = HydraFusionWorker(
+        faiss_worker,
+        bm25_worker,
+        graph_worker,
+        second_pass_worker,
+    )
+
+    scheduler.register_worker("second_pass", second_pass_worker.process)
+    scheduler.register_worker("hydra", hydra_worker.process)
+
+    debug("HydraFusionWorker + SecondPassWorker registered")
+
+    # ---- Temporal worker ----
     if getattr(settings, "USE_TEMPORAL_WORKER", False):
         temporal_index = TemporalIndex(db)
         temporal_count = temporal_index.build()
+        system.temporal_index = temporal_index
 
         temporal_worker = TemporalWorker(
             temporal_index,
+            db=db,
         )
 
         scheduler.register_worker(
@@ -419,8 +497,20 @@ def _init_blackboard(system, db, vector_store):
             f"(indexed={temporal_count} memories)"
         )
 
+    # ---- Load selected new-style worker plugins ----
+    # Legacy workers above remain explicitly wired and untouched. Only names
+    # selected in WORKERS_TO_USE that are not legacy handlers are imported.
+    system.worker_plugins = load_worker_plugins(
+        getattr(settings, "WORKERS_TO_USE", []),
+        scheduler,
+        system=system,
+    )
+
     # ---- Attach blackboard components ----
     system.blackboard = blackboard
     system.scheduler = scheduler
     system.bm25_ranker = bm25_ranker
     system.inverted_index = inverted_index
+
+    if getattr(settings, "CONSOLIDATE_AUTO", False):
+        system.consolidator.start_auto()

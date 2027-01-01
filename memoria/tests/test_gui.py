@@ -229,6 +229,12 @@ class FakeSettings:
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def allow_tmp_ingest_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEMORIA_INGEST_ROOTS", str(tmp_path))
+    monkeypatch.delenv("MEMORIA_API_KEY", raising=False)
+
+
 @pytest.fixture
 def fake_memory():
     memory = FakeMemoryInterface()
@@ -1225,10 +1231,17 @@ def test_gui_core_500_translation(
 
     body = require_json(response, f"{endpoint} forced failure")
 
-    require(
-        body.get("error") == "forced GUI failure",
-        f"{endpoint} unexpected error body: {body!r}",
-    )
+    if endpoint in ("/ingest_code", "/ingest_pdf"):
+        # Ingestion errors must not leak paths or internals.
+        require(
+            body.get("error") == "Ingestion failed; see server log",
+            f"{endpoint} unexpected error body: {body!r}",
+        )
+    else:
+        require(
+            body.get("error") == "forced GUI failure",
+            f"{endpoint} unexpected error body: {body!r}",
+        )
 
 
 def test_gui_stats_500_translation(client, fake_memory):
@@ -1267,6 +1280,8 @@ def test_gui_expected_routes():
         ("GET", "/signals"),
         ("POST", "/signals/toggle"),
         ("GET", "/history"),
+        ("GET", "/settings/integrity-check"),
+        ("POST", "/settings/integrity-check"),
         ("GET", "/settings/auto-store"),
         ("POST", "/settings/auto-store"),
         ("POST", "/settings/auto-store/toggle"),
@@ -1301,3 +1316,41 @@ def test_gui_unknown_endpoint(client):
         404,
         "GUI unknown endpoint",
     )
+
+
+# ---------------------------------------------------------------------------
+# Access control
+# ---------------------------------------------------------------------------
+
+def test_gui_ingest_code_outside_allowed_root_is_forbidden(client, fake_memory, tmp_path):
+    outside = tmp_path.parent
+
+    response = client.post("/ingest_code", json={"directory": str(outside)})
+
+    require_status(response, 403, "POST /ingest_code outside root")
+    require(
+        not fake_memory.ingest_code_calls,
+        "ingest_code ran for a path outside the allowed roots",
+    )
+
+
+def test_gui_ingest_pdf_outside_allowed_root_is_forbidden(client, fake_memory, tmp_path):
+    outside = tmp_path.parent / "outside.pdf"
+
+    response = client.post("/ingest_pdf", json={"filepath": str(outside)})
+
+    require_status(response, 403, "POST /ingest_pdf outside root")
+
+
+def test_gui_api_key_enforced_when_configured(client, fake_memory, monkeypatch, tmp_path):
+    monkeypatch.setenv("MEMORIA_API_KEY", "secret")
+
+    denied = client.post("/ingest_code", json={"directory": str(tmp_path)})
+    require_status(denied, 401, "POST /ingest_code without key")
+
+    allowed = client.post(
+        "/ingest_code",
+        json={"directory": str(tmp_path)},
+        headers={"X-API-Key": "secret"},
+    )
+    require_status(allowed, 200, "POST /ingest_code with key")

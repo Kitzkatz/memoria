@@ -73,7 +73,7 @@ class ScoreFinalizer:
         The finalizer uses `attribute_boost` as the attribute signal.
         """
 
-        active_weights = weights or self.weights
+        active_weights = weights if weights is not None else self.weights
 
         # Pre-compute enabled signals for speed.
         use_bm25 = active_weights.get("bm25", 0.0) > 0.001
@@ -85,37 +85,39 @@ class ScoreFinalizer:
             # Relevance
             # --------------------------------------------------
 
-            if self.use_sigmoid:
-                scale = max(self.sigmoid_scale, 1e-6)
+            normalized_relevance = float(candidate.normalized_score or 0.0)
+            if not math.isfinite(normalized_relevance):
+                normalized_relevance = 0.0
 
-                relevance = 1.0 / (
-                    1.0
-                    + math.exp(
-                        -candidate.normalized_score / scale
-                    )
-                )
+            if self.use_sigmoid:
+                scale = max(float(self.sigmoid_scale), 1e-6)
+                logistic_input = max(-60.0, min(60.0, normalized_relevance / scale))
+                relevance = 1.0 / (1.0 + math.exp(-logistic_input))
             else:
-                relevance = max(
-                    0.0,
-                    min(
-                        1.0,
-                        candidate.normalized_score / 5.0,
-                    ),
-                )
+                # Z-scores are unbounded. Dividing by five and clipping made
+                # every below-average candidate score exactly zero, creating
+                # large ranking ties. Keep the mapping bounded and strictly
+                # monotonic for distinct z-scores instead.
+                normalizer = candidate.diagnostics.get("normalizer", {})
+                method = normalizer.get("method", getattr(settings, "SCORE_NORMALIZER_METHOD", "zscore"))
+                if str(method).startswith("minmax"):
+                    relevance = max(0.0, min(1.0, normalized_relevance))
+                else:
+                    relevance = 0.5 + math.atan(normalized_relevance) / math.pi
 
             # --------------------------------------------------
             # Core signals
             # --------------------------------------------------
 
-            importance = candidate.importance_score
-            recency = candidate.recency_score
+            importance = max(0.0, min(1.0, float(candidate.importance_score or 0.0)))
+            recency = max(0.0, min(1.0, float(candidate.recency_score or 0.0)))
 
             # --------------------------------------------------
             # Diversity
             # --------------------------------------------------
 
             if use_diversity:
-                diversity = candidate.diversity_score
+                diversity = max(0.0, min(1.0, float(candidate.diversity_score or 0.0)))
             else:
                 diversity = 0.0
 
@@ -131,9 +133,17 @@ class ScoreFinalizer:
                     "attribute_boost",
                     0.0,
                 )
+                try:
+                    attribute = float(attribute or 0.0)
+                except (TypeError, ValueError):
+                    attribute = 0.0
 
-                attribute_squashed = 1.0 / (
-                    1.0 + math.exp(-attribute * 2.0)
+                # Zero attribute evidence must contribute zero, not the
+                # 0.5 baseline introduced by a logistic transform.
+                attribute_squashed = (
+                    attribute / (1.0 + abs(attribute))
+                    if math.isfinite(attribute)
+                    else 0.0
                 )
             else:
                 attribute = 0.0
@@ -150,11 +160,14 @@ class ScoreFinalizer:
                     0.0,
                 )
 
-                bm25_squashed = 1.0 / (
-                    1.0 + math.exp(-bm25)
-                )
+                if candidate.diagnostics.get("bm25_normalized"):
+                    bm25_squashed = max(0.0, min(1.0, float(bm25)))
+                else:
+                    # Backward compatibility for callers passing raw BM25.
+                    raw_bm25 = max(0.0, float(bm25))
+                    bm25_squashed = raw_bm25 / (1.0 + raw_bm25)
 
-                candidate.diagnostics["bm25_raw"] = bm25
+                candidate.diagnostics.setdefault("bm25_raw", candidate.diagnostics.get("bm25_raw_score", bm25))
                 candidate.diagnostics[
                     "squashed_bm25"
                 ] = bm25_squashed
@@ -167,21 +180,15 @@ class ScoreFinalizer:
             # --------------------------------------------------
 
             final = (
-                relevance
-                * active_weights["relevance"]
-                + importance
-                * active_weights["importance"]
-                + recency
-                * active_weights["recency"]
-                + (1.0 - diversity)
-                * active_weights["diversity"]
-                + attribute_squashed
-                * active_weights["attribute"]
-                + bm25_squashed
-                * active_weights["bm25"]
+                relevance * active_weights.get("relevance", 0.0)
+                + importance * active_weights.get("importance", 0.0)
+                + recency * active_weights.get("recency", 0.0)
+                + (1.0 - diversity) * active_weights.get("diversity", 0.0)
+                + attribute_squashed * active_weights.get("attribute", 0.0)
+                + bm25_squashed * active_weights.get("bm25", 0.0)
             )
 
-            candidate.final_score = final
+            candidate.final_score = final if math.isfinite(final) else 0.0
 
             # --------------------------------------------------
             # Diagnostics
@@ -214,27 +221,27 @@ class ScoreFinalizer:
                 ] = {
                     "relevance": (
                         relevance
-                        * active_weights["relevance"]
+                        * active_weights.get("relevance", 0.0)
                     ),
                     "importance": (
                         importance
-                        * active_weights["importance"]
+                        * active_weights.get("importance", 0.0)
                     ),
                     "recency": (
                         recency
-                        * active_weights["recency"]
+                        * active_weights.get("recency", 0.0)
                     ),
                     "diversity": (
                         (1.0 - diversity)
-                        * active_weights["diversity"]
+                        * active_weights.get("diversity", 0.0)
                     ),
                     "attribute": (
                         attribute_squashed
-                        * active_weights["attribute"]
+                        * active_weights.get("attribute", 0.0)
                     ),
                     "bm25": (
                         bm25_squashed
-                        * active_weights["bm25"]
+                        * active_weights.get("bm25", 0.0)
                     ),
                 }
 

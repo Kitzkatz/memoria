@@ -128,6 +128,11 @@ class TemporalParser:
         re.IGNORECASE,
     )
 
+    _OLDEST = re.compile(
+        r"\b(?:oldest|earliest)\b",
+        re.IGNORECASE,
+    )
+
     _BARE_LAST = re.compile(
         r"\blast\s+(?:thing|time|event|job|place|person|one|visit|trip|purchase)\b",
         re.IGNORECASE,
@@ -676,17 +681,46 @@ class TemporalParser:
             )
 
         # ----------------------------------------------------------
-        # 13. Temporal intent
+        # 13. Absolute chronological ordering
+        # ----------------------------------------------------------
+
+        if self._OLDEST.search(text):
+            constraints.append(
+                TemporalConstraint(
+                    relation="oldest",
+                    text=self._OLDEST.search(text).group(0),
+                )
+            )
+        elif self._FIRST.search(text):
+            constraints.append(
+                TemporalConstraint(
+                    relation="first",
+                    text=self._FIRST.search(text).group(0),
+                )
+            )
+
+        bare_last = self._BARE_LAST.search(text)
+        if bare_last:
+            constraints.append(
+                TemporalConstraint(
+                    relation="last",
+                    text=bare_last.group(0),
+                )
+            )
+
+        # ----------------------------------------------------------
+        # 14. Temporal intent
         # ----------------------------------------------------------
 
         has_temporal_intent = bool(
             self._TEMPORAL_INTENT.search(text)
             or self._FIRST.search(text)
+            or self._OLDEST.search(text)
             or self._BARE_LAST.search(text)
         )
 
         # ----------------------------------------------------------
-        # 14. Deduplicate constraints
+        # 15. Deduplicate constraints
         # ----------------------------------------------------------
 
         deduped: List[TemporalConstraint] = []

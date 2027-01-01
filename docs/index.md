@@ -1,79 +1,80 @@
 ---
-title: Memoria
-description: Local-first, LLM-agnostic memory substrate for persistent contextual retrieval.
+title: Home
 ---
 
-# Memoria
+<section class="hero" markdown="1">
 
-**Local-first, LLM-agnostic memory substrate with parallel hybrid retrieval, multi-signal ranking, declarative type routing, and a plugin-based architecture.**
+# Memory infrastructure first
 
-- **4GB RAM · CPU-only · No cloud · No API keys required · MIT licensed**
-- Built solo. Designed to be extended rather than replaced.
+Local-first, LLM-agnostic memory with hybrid retrieval, multi-signal ranking and a plugin architecture. No cloud, API key, GPU or LLM required.
 
-Memoria is a configurable **memory/retrieval substrate**, not a chatbot-specific memory implementation. It stores memories, routes queries by memory type, retrieves candidates using parallel workers, ranks and finalizes results, constructs context, and exposes the system through CLI, TUI, GUI, and API interfaces.
+[Get started](INSTALLATION.md){: .btn} [What's new in 2.0.0](CHANGELOG_2.0.0.md){: .btn .ghost}
 
----
+</section>
 
-## Where To Start
+```bash
+pip install kitzkatz-memoria
+```
 
-| I want to… | Read this |
-|------------|-----------|
-| Install Memoria and run my first query | [Getting Started](getting-started.md) |
-| Understand every setting | [Configuration](configuration.md) |
-| Build an adapter for a new dataset | [Adapters](adapters.md) |
-| Understand how retrieval works | [Retrieval](retrieval.md) |
-| See benchmark methodology and results | [Benchmarks](benchmarks.md) |
-| Use the HTTP API | [API](api.md) |
-| Understand the architecture | [Architecture](ARCHITECTURE.md) |
-| Write a plugin | [Plugins](PLUGINS.md) |
+## Start here
 
----
+<div class="grid" markdown="1">
+<div markdown="1">
 
-## What It Is
+### Learn
 
-Memoria is a fully local memory system for LLMs and other applications that need persistent contextual retrieval.
+- [Installation](INSTALLATION.md)
+- [Architecture](ARCHITECTURE.md)
+- [Configuration](CONFIGURATION.md)
+- [Subsystems](SUBSYSTEMS.md)
 
-Memoria stores **raw memories**. Extraction produces indexes — entities, relationships, embeddings, importance — that annotate each raw memory. Retrieval returns the original memory, not a decomposed fragment of it.
+</div>
+<div markdown="1">
 
-Retrieval workers can include:
+### Ingest
 
-- **FAISS** — semantic retrieval
-- **BM25** — lexical retrieval
-- **Graph** — entity/relationship traversal
-- **Phrase** — phrase matching
-- **Attribute** — structured attribute retrieval
-- **Fusion** — combined retrieval strategies
+- [Ingesting data](MASS_INGEST.md)
+- [Mass ingestion runbook](MASS_INGESTION_2.0.0.md)
+- [Consolidation](CONSOLIDATION_2.0.0.md)
+- [MemClamp](MEMCLAMP.md)
 
-Retrieval workers are coordinated through a **blackboard/scheduler architecture** with declarative completion policies rather than requiring the query handler to synchronously wait for every worker.
+</div>
+<div markdown="1">
 
-**You own your data. No cloud. No subscription.**
+### Operate
 
----
+- [Hub](HUB.md)
+- [MCP server](MCP.md)
+- [Tenants and workers](TENANTS_AND_WORKERS_2.0.0.md)
+- [Distributed embedding](DISTRIBUTED.md)
 
-## Design Goals
+</div>
+<div markdown="1">
 
-- Local-first
-- LLM-agnostic at the memory layer
-- Retrieval responsible for **finding** candidates; ranking responsible for **deciding usefulness**
-- Independently replaceable retrieval workers
-- Extensible through plugins, not forks
+### Internals
 
----
+- [Retrieval fusion](FUSION.md)
+- [BP128](BP128.md)
+- [CPU optimization](CPU_OPTIMIZATION.md)
+- [Worker modes](benchmark_worker_modes.md)
 
-## Project History & Design
+</div>
+</div>
 
-- [Project Overview](02_project_overview.md)
-- [Project Status](01_project_status.md)
-- [Dataflow](04_Dataflow.md)
-- [Design Principles](05_Design_Principles.md)
-- [Design Intent](07_design_intent.md)
-- [Roadmap](06_roadmap.md)
-- [Release Strategy](09_release_strategy.md)
-- [Manifesto](project_manifesto.md)
-- [V3](v3.md) · [V4](v4.md) · [V5](v5.md)
+## Benchmarks and adapters
 
----
+- [Running the benchmarks](BENCHMARKS.md)
+- [CUAD](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/CUAD_ADAPTER.md), [Probulator](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/probulator/README.md), [Obsidian](https://github.com/Kitzkatz/memoria/blob/main/memoria/benchmark/obsidian/README.md)
 
-## License
+## Release information
 
-MIT
+- Changelogs: [2.0.0](CHANGELOG_2.0.0.md), [1.1.3](CHANGELOG_1.1.3.md), [1.1.2](CHANGELOG_1.1.2.md)
+- [Release verification](RELEASE_VERIFICATION.md) and [coverage matrix](COVERAGE_MATRIX.md)
+- [Security policy](https://github.com/Kitzkatz/memoria/blob/main/memoria/Security.md)
+
+## Contributors
+
+| Contributor | Contribution |
+|---|---|
+| [KitzKatz](https://github.com/Kitzkatz) | Creator and maintainer |
+| Mohamad Njadat | Security reports that drove the 2.0.0 server hardening |

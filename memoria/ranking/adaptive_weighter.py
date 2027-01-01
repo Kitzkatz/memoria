@@ -2,9 +2,12 @@
 import json
 import re
 import os
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Dict, Optional
 
-from cache.config import settings
+from cache.config import settings, _user_config_path
 from core.logger import debug
 
 
@@ -26,7 +29,7 @@ def compute_signal_deltas(benchmark_file: str) -> Dict[str, float]:
         return {}
 
     try:
-        with open(benchmark_file, "r") as f:
+        with open(benchmark_file, "r", encoding="utf-8") as f:
             data = json.load(f)
     except json.JSONDecodeError as e:
         debug(
@@ -88,8 +91,8 @@ def compute_signal_deltas(benchmark_file: str) -> Dict[str, float]:
 
 def _normalize_bounded_weights(
     weights: Dict[str, float],
-    minimum: float = 0.01,
-    maximum: float = 0.50,
+    minimum: float = None,
+    maximum: float = None,
 ) -> Dict[str, float]:
     """
     Normalize weights so they sum to 1.0 while respecting bounds.
@@ -101,6 +104,14 @@ def _normalize_bounded_weights(
     """
     if not weights:
         return {}
+    if minimum is None:
+        minimum = float(getattr(settings, "ADAPTIVE_WEIGHT_MIN", 0.01))
+    if maximum is None:
+        maximum = float(getattr(settings, "ADAPTIVE_WEIGHT_MAX", 0.40))
+    if minimum < 0 or maximum <= 0 or minimum > maximum:
+        raise ValueError("Invalid adaptive weight bounds")
+    if len(weights) * minimum > 1.0 or len(weights) * maximum < 1.0:
+        raise ValueError("Adaptive weight bounds cannot sum to 1.0")
 
     result = {
         signal: max(minimum, min(maximum, float(value)))
@@ -193,7 +204,7 @@ def _normalize_bounded_weights(
 
 def adjust_weights(
     deltas: Dict[str, float],
-    step_size: float = 0.02,
+    step_size: float = None,
 ) -> Dict[str, float]:
     """
     Adjust ranking weights based on signal deltas.
@@ -204,6 +215,10 @@ def adjust_weights(
     - If delta is POSITIVE (winner wins on this signal), DECREASE
       the weight.
     """
+    if step_size is None:
+        step_size = float(getattr(settings, "ADAPTIVE_WEIGHT_STEP", 0.02))
+    step_size = max(0.0, float(step_size))
+
     if not deltas:
         debug(
             "[AdaptiveWeighter] No deltas provided, "
@@ -255,9 +270,8 @@ def adjust_weights(
 
         weights[signal] += adjustment
 
-    # Apply bounds and normalize together so the final result:
-    #   1. stays within [0.01, 0.50]
-    #   2. sums to 1.0
+    # Apply configured bounds and normalize together so the final result
+    # remains valid for the configured adaptive-weight range.
     weights = _normalize_bounded_weights(weights)
 
     return weights
@@ -307,79 +321,80 @@ def save_weights_to_config(
     new_weights: Dict[str, float],
     config_path: Optional[str] = None,
 ):
-    """
-    Update config.py with new weights.
-    """
-    if config_path is None:
-        config_path = os.path.join("cache", "config.py")
+    """Atomically update ranking weights in the user's TOML configuration.
 
-    if not os.path.exists(config_path):
-        debug(
-            f"[AdaptiveWeighter] Config file not found: "
-            f"{config_path}"
+    The previous implementation edited ``cache/config.py`` directly. That
+    bypassed the actual TOML configuration layer and could rewrite source
+    code. This version changes only the user config file and preserves a
+    backup before replacement.
+    """
+    path = Path(config_path) if config_path is not None else _user_config_path()
+    if path.suffix.lower() == ".py":
+        raise ValueError("Adaptive weights must be written to config.toml, not Python source")
+    if not path.exists():
+        raise FileNotFoundError(f"User configuration not found: {path}")
+
+    content = path.read_text(encoding="utf-8")
+    for signal, value in new_weights.items():
+        key = f"RANKING_{str(signal).upper()}"
+        replacement = f"{key} = {float(value):.6f}"
+        pattern = re.compile(
+            rf"(?m)^(\s*{re.escape(key)}\s*=\s*)[^#\r\n]*(\s*(?:#.*)?)$"
         )
-        return
+        if pattern.search(content):
+            content = pattern.sub(
+                lambda match: f"{match.group(1)}{float(value):.6f}{match.group(2)}",
+                content,
+                count=1,
+            )
+        else:
+            content = content.rstrip() + f"\n{replacement}\n"
 
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup_path = path.with_suffix(path.suffix + ".backup")
+    shutil.copy2(path, backup_path)
+
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
     try:
-        with open(config_path, "r") as f:
-            content = f.read()
-
-        backup_path = config_path + ".backup"
-
-        with open(backup_path, "w") as f:
-            f.write(content)
-
-        debug(
-            f"[AdaptiveWeighter] Backed up config to {backup_path}"
-        )
-
-        for signal, value in new_weights.items():
-            pattern = (
-                f"RANKING_{signal.upper()}: float = [0-9.]+"
-            )
-            replacement = (
-                f"RANKING_{signal.upper()}: float = {value:.4f}"
-            )
-            content = re.sub(
-                pattern,
-                replacement,
-                content,
-            )
-
-            pattern2 = (
-                f"RANKING_{signal.upper()}: float=[0-9.]+"
-            )
-            replacement2 = (
-                f"RANKING_{signal.upper()}: float={value:.4f}"
-            )
-            content = re.sub(
-                pattern2,
-                replacement2,
-                content,
-            )
-
-        with open(config_path, "w") as f:
-            f.write(content)
-
-        debug(
-            f"[AdaptiveWeighter] Updated {config_path} "
-            f"with new weights"
-        )
-
-    except Exception as e:
-        debug(
-            f"[AdaptiveWeighter] Error saving weights: {e}"
-        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        try:
+            directory_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+        debug(f"[AdaptiveWeighter] Updated user TOML config: {path}")
+        return str(path)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
 
 
 def adaptive_weighter_pipeline(
     benchmark_file: str,
     dry_run: bool = False,
-    step_size: float = 0.02,
+    step_size: float = None,
 ):
     """
     Run the full adaptive weighting pipeline.
     """
+    if not getattr(settings, "USE_ADAPTIVE_WEIGHTS", True):
+        debug("[AdaptiveWeighter] Disabled by USE_ADAPTIVE_WEIGHTS")
+        return None
+
     debug("[AdaptiveWeighter] Starting pipeline...")
 
     deltas = compute_signal_deltas(benchmark_file)

@@ -8,20 +8,25 @@ Usage:
 """
 
 import argparse
+import os
 from core.logger import debug, info
 import uvicorn
 from app import app
+from _version import __version__
+from shared.net_security import require_safe_bind
 
 
 def main():
     parser = argparse.ArgumentParser(description="Memoria Server")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to bind")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind (default: loopback). Other addresses require MEMORIA_API_KEY")
     parser.add_argument("--port", type=int, default=8000, help="Port to listen on")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload (development)")
     args = parser.parse_args()
 
+    args.host = require_safe_bind(args.host, os.environ.get("MEMORIA_API_KEY"), "MEMORIA_API_KEY")
+
     info("========================================")
-    info("      🧠 Memoria V1.0")
+    info(f"      🧠 Memoria V{__version__}")
     info("========================================")
     info(f"   Host: {args.host}")
     info(f"   Port: {args.port}")

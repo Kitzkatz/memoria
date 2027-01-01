@@ -96,6 +96,8 @@ def reflect():
         return {
             "reflection": mc.reflect()
         }
+    except AttributeError:          # the memory system has no reflection step yet
+        raise HTTPException(status_code=501, detail="Reflection is not implemented")
     except Exception as e:
         error(f"[API] Reflect error: {e}", category="api")
         raise HTTPException(status_code=500, detail=str(e))

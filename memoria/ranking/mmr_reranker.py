@@ -131,17 +131,22 @@ class MMRReranker:
         sim_matrix = np.dot(normalized, normalized.T)
 
         # ---- Adaptive Lambda ----
+        # Lambda is the relevance/diversity tradeoff: values near 1.0 make
+        # MMR almost identical to relevance sorting. The previous settings
+        # (0.95+ followed by another +0.10) effectively disabled diversity for
+        # small candidate pools, which are the common interactive case.
         current_lambda = self.lambda_param
         if self.adaptive_lambda:
             candidate_count = len(working)
             if candidate_count <= 10:
-                current_lambda = 0.95
+                current_lambda = 0.70
             elif candidate_count <= 30:
-                current_lambda = 0.90
+                current_lambda = 0.75
             elif candidate_count <= 75:
-                current_lambda = 0.85
-            else:
                 current_lambda = 0.80
+            else:
+                current_lambda = 0.85
+        current_lambda = max(0.0, min(1.0, float(current_lambda)))
 
         # ---- Seed with highest relevance ----
         selected_indices = []
@@ -164,7 +169,7 @@ class MMRReranker:
         remaining_indices.remove(first_idx)
 
         # ---- Greedy MMR Selection ----
-        effective_lambda = min(1.0, current_lambda + 0.10)
+        effective_lambda = current_lambda
 
         while remaining_indices and len(selected_indices) < k:
             best_idx = -1

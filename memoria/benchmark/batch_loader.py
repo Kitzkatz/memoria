@@ -82,7 +82,7 @@ class BatchLoader:
                             serialized = json.dumps(item)
                             if len(serialized) < 1000:
                                 texts.append(serialized)
-                        except:
+                        except (TypeError, ValueError):
                             pass
 
             elif isinstance(item, list):
@@ -104,6 +104,7 @@ class BatchLoader:
         max_workers: int = 4,
         metadatas: Optional[List[Dict[str, Any]]] = None,
         skip_embedding_build: bool = False,
+        raise_on_error: bool = True,
     ) -> int:
         """
         Insert texts into memory in batches.
@@ -188,6 +189,7 @@ class BatchLoader:
 
                 except Exception as e:
                     error(f"[BatchLoader] Error inserting batch: {e}", category="benchmark")
+                    if raise_on_error: raise
 
         finally:
             # Restore auto-store

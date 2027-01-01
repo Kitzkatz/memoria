@@ -1,3 +1,4 @@
+from cache.config import settings
 from core.logger import debug
 import json
 import re
@@ -153,6 +154,8 @@ class MemoryExtractor:
 
         try:
             out = self.llm.chat(prompt)
+            if not out.strip():
+                return {}              # no reply: nothing to parse or report
 
             # Clean response — try to find JSON
             cleaned = out.strip()
@@ -197,8 +200,8 @@ class MemoryExtractor:
         if metadata:
             record.metadata.update(metadata)
 
-        # LLM enrichment (if available)
-        if self.llm:
+        # Optional LLM enrichment; rule-based extraction above always runs.
+        if self.llm and getattr(settings, "LLM_ENRICHMENT", False):
             try:
                 data = self.llm_extract(text)
                 if data:

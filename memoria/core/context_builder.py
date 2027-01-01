@@ -11,9 +11,18 @@ class ContextBuilder:
         min_score=None,
         token_budget=None
     ):
-        self.max_memories = max_memories or settings.CONTEXT_MAX_MEMORIES
-        self.min_score = min_score or settings.CONTEXT_MIN_SCORE
-        self.token_budget = token_budget or settings.CONTEXT_TOKEN_BUDGET
+        self.max_memories = (
+            max_memories if max_memories is not None
+            else settings.CONTEXT_MAX_MEMORIES
+        )
+        self.min_score = (
+            min_score if min_score is not None
+            else settings.CONTEXT_MIN_SCORE
+        )
+        self.token_budget = (
+            token_budget if token_budget is not None
+            else settings.CONTEXT_TOKEN_BUDGET
+        )
         self.tokens = TokenEstimator()
 
     # ----------------------------------
@@ -30,8 +39,19 @@ class ContextBuilder:
         # Score filtering
         filtered = [
             c for c in candidates
-            if c.base_score >= self.min_score
+            if (
+                c.base_score >= self.min_score
+                or "cross_encoder_score" in c.diagnostics
+            )
         ]
+
+        # A threshold should trim weak candidates, not erase a query's
+        # entire result set when every retrieved candidate falls just below
+        # it. The ranker has already sorted candidates by base score, so the
+        # best available result is a safe fallback.
+        if not filtered and candidates:
+            filtered = [max(candidates, key=lambda candidate: candidate.base_score)]
+            filtered[0].diagnostics["context_threshold_fallback"] = True
 
         debug("[FILTER] After threshold:", len(filtered))
 

@@ -412,78 +412,72 @@ class TemporalIndex:
         constraints: List[TemporalConstraint],
         limit: int,
     ) -> List[Tuple[int, float]]:
-        """
-        Resolve temporal constraints into an ordered candidate list.
+        """Apply restrictive temporal constraints, then chronological order.
 
-        The returned score is an internal temporal-rank score. The
-        second-stage RRF uses candidate position, not this numeric value.
+        Date/range constraints intersect (AND semantics). Ordering constraints
+        such as latest/oldest change order but never widen the eligible set.
+        All eligible IDs are considered before applying `limit`, so a small
+        per-constraint top-k cannot accidentally hide valid intersections.
         """
         self._ensure_built()
-
-        if not constraints or limit <= 0:
+        if not constraints or limit <= 0 or not self._entries:
             return []
 
-        # First temporal position wins when multiple constraints match
-        # the same memory. This preserves the behavior of the current
-        # temporal branch while allowing richer constraints.
-        rank: Dict[int, int] = {}
+        restrictive_sets = []
+        ordering_relations = set()
 
         for constraint in constraints:
-            relation = constraint.relation
+            relation = str(getattr(constraint, "relation", "")).lower()
+            start = getattr(constraint, "start", None)
+            end = getattr(constraint, "end", None)
 
-            if relation == "most_recent":
-                candidates = self.search_most_recent(limit)
-
-            elif relation == "before":
-                if constraint.end is None:
-                    continue
-
-                candidates = self.search_before(
-                    constraint.end,
-                    limit,
+            if relation in {"before", "until"}:
+                boundary = end or start
+                if boundary is not None:
+                    restrictive_sets.append(
+                        set(self.search_by_timestamp(None, boundary, None))
+                    )
+            elif relation in {"after", "since"}:
+                boundary = start or end
+                if boundary is not None:
+                    restrictive_sets.append(
+                        set(self.search_by_timestamp(boundary, None, None))
+                    )
+            elif relation in {"between", "during"}:
+                restrictive_sets.append(
+                    set(self.search_by_timestamp(start, end, None))
                 )
+            elif relation in {
+                "first", "oldest", "last", "newest", "most_recent", "latest"
+            }:
+                ordering_relations.add(relation)
 
-            elif relation == "after":
-                if constraint.start is None:
-                    continue
+        if restrictive_sets:
+            eligible = restrictive_sets[0].copy()
+            for restriction in restrictive_sets[1:]:
+                eligible.intersection_update(restriction)
+                if not eligible:
+                    return []
+        else:
+            eligible = set(self._by_id)
 
-                candidates = self.search_after(
-                    constraint.start,
-                    limit,
-                )
+        oldest_first = bool(ordering_relations & {"first", "oldest"})
+        if oldest_first:
+            ordered_ids = sorted(
+                eligible,
+                key=lambda memory_id: (self._by_id.get(memory_id), memory_id),
+            )
+        else:
+            ordered_ids = sorted(
+                eligible,
+                key=lambda memory_id: (self._by_id.get(memory_id), memory_id),
+                reverse=True,
+            )
 
-            elif relation == "between":
-                memory_ids = self.search_by_timestamp(
-                    constraint.start,
-                    constraint.end,
-                    limit,
-                )
-
-                candidates = [
-                    (memory_id, 0.0)
-                    for memory_id in memory_ids
-                ]
-
-            else:
-                continue
-
-            for position, (memory_id, _) in enumerate(
-                candidates,
-                start=1,
-            ):
-                previous = rank.get(memory_id)
-
-                if previous is None or position < previous:
-                    rank[memory_id] = position
-
-        ordered = sorted(
-            rank.items(),
-            key=lambda item: (item[1], item[0]),
-        )
-
+        ordered_ids = ordered_ids[:limit]
         return [
             (memory_id, 1.0 / position)
-            for memory_id, position in ordered[:limit]
+            for position, memory_id in enumerate(ordered_ids, start=1)
         ]
 
     # ================================================================

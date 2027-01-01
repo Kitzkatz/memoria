@@ -32,6 +32,14 @@ class RelevanceManager:
 
         self._load()
 
+    def clear_scope(self) -> None:
+        """Clear memory-ID keyed relevance state without writing it to disk."""
+        with self._lock:
+            self.query_counts.clear()
+            self.last_accessed.clear()
+            self.user_feedback.clear()
+            self._dirty = False
+
     # -------------------------
     # Record operations
     # -------------------------
@@ -214,9 +222,24 @@ class RelevanceManager:
                 data = json.load(f)
 
             with self._lock:
-                self.query_counts = defaultdict(int, data.get("query_counts", {}))
-                self.last_accessed = data.get("last_accessed", {})
-                self.user_feedback = data.get("user_feedback", {})
+                self.query_counts = defaultdict(
+                    int,
+                    {
+                        int(mem_id): int(count)
+                        for mem_id, count in data.get("query_counts", {}).items()
+                        if str(mem_id).lstrip("-").isdigit()
+                    },
+                )
+                self.last_accessed = {
+                    int(mem_id): float(timestamp)
+                    for mem_id, timestamp in data.get("last_accessed", {}).items()
+                    if str(mem_id).lstrip("-").isdigit()
+                }
+                self.user_feedback = {
+                    int(mem_id): int(score)
+                    for mem_id, score in data.get("user_feedback", {}).items()
+                    if str(mem_id).lstrip("-").isdigit()
+                }
 
             debug(f"[RelevanceManager] Loaded {len(self.query_counts)} entries", category="memory")
 

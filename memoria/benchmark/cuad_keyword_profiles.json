@@ -1,0 +1,30 @@
+{
+  "change_of_control": {
+    "description": "Addleshaw-style Change of Control lexical profile; source syntax retained for audit.",
+    "match": [
+      "change of control",
+      "change-control",
+      "change control"
+    ],
+    "source_query": "\"change control\"~5^5, \"control changed\"~5^5, \"merger consolidation\"~10^2, \"sale transfer\"~10^2, \"change ownership\"~10^2, \"sale substantially\"~10^2, \"assets substantially\"~10^2, \"assignment transfer\"~10^2, \"sale assets\"~10^2, \"sale merger\"~10^2, \"transfer interest\"~10^2, \"business transfer\"~10^2, \"ownership transfer\"~10^2, \"transfer assign\"~10^2, \"management change\"~10^2, \"written notice\"~5, \"written consent\"~5",
+    "keywords": [
+      {"phrase": "change control", "proximity": 5, "boost": 5},
+      {"phrase": "control changed", "proximity": 5, "boost": 5},
+      {"phrase": "merger consolidation", "proximity": 10, "boost": 2},
+      {"phrase": "sale transfer", "proximity": 10, "boost": 2},
+      {"phrase": "change ownership", "proximity": 10, "boost": 2},
+      {"phrase": "sale substantially", "proximity": 10, "boost": 2},
+      {"phrase": "assets substantially", "proximity": 10, "boost": 2},
+      {"phrase": "assignment transfer", "proximity": 10, "boost": 2},
+      {"phrase": "sale assets", "proximity": 10, "boost": 2},
+      {"phrase": "sale merger", "proximity": 10, "boost": 2},
+      {"phrase": "transfer interest", "proximity": 10, "boost": 2},
+      {"phrase": "business transfer", "proximity": 10, "boost": 2},
+      {"phrase": "ownership transfer", "proximity": 10, "boost": 2},
+      {"phrase": "transfer assign", "proximity": 10, "boost": 2},
+      {"phrase": "management change", "proximity": 10, "boost": 2},
+      {"phrase": "written notice", "proximity": 5, "boost": 1},
+      {"phrase": "written consent", "proximity": 5, "boost": 1}
+    ]
+  }
+}

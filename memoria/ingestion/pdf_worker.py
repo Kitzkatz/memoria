@@ -103,7 +103,7 @@ class PDFWorker:
             ids = self.memory.store_many(
                 texts,
                 memory_type=memory_type,
-                metadata=[
+                metadatas=[
                     {
                         "source_file": chunk["source_file"],
                         "page": chunk["page"],

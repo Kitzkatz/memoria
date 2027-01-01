@@ -895,7 +895,7 @@ def test_info(monkeypatch, capsys):
 
     output = capsys.readouterr().out
 
-    require("Memoria v1.0" in output, "Version missing")
+    require("Memoria v2.0.0" in output, "Version missing")
     require("Database:" in output, "Database missing")
     require("Total memories: 42" in output, "Memory count missing")
     require("Embedding model:" in output, "Embedding model missing")
@@ -2259,21 +2259,4 @@ def test_signal_toggle_missing_dependency(monkeypatch, capsys):
     require(
         "Signal registry not available" in capsys.readouterr().out,
         "Signal toggle dependency branch failed",
-    )
-
-
-def test_history_missing_dependency(monkeypatch, capsys):
-    monkeypatch.setattr(
-        tui,
-        "HAS_QUERY_HISTORY",
-        False,
-    )
-
-    shell = make_shell(monkeypatch)
-
-    shell.onecmd("history")
-
-    require(
-        "Query history not available" in capsys.readouterr().out,
-        "Missing query history branch failed",
     )

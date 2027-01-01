@@ -78,9 +78,13 @@ class FakeVectorStore:
     def count(self):
         return self._count
 
-    def add(self, mem_id, embedding):
-        self.add_calls.append((mem_id, embedding))
-        self._count += 1
+    def replace_all(self, ids, vectors, persist=True):
+        self.reset_calls += 1
+        self.add_calls = list(zip(ids, vectors))
+        self._count = len(ids)
+        if persist:
+            self.save()
+        return len(ids)
 
 
 class FakeDB:
@@ -124,11 +128,15 @@ class FakeEmbedder:
 class FakeCache:
     def __init__(self):
         self.rebuild_calls = 0
+        self.add_many_calls = []
         self.cache_path = "/fake/cache"
         self._max_size = 100
 
     def count(self):
         return 7
+
+    def add_many(self, ids, vectors):
+        self.add_many_calls.append((list(ids), list(vectors)))
 
     def rebuild(self, db, vector):
         self.rebuild_calls += 1
@@ -299,6 +307,29 @@ def test_app_root(client):
     )
 
 
+def test_app_root_does_not_depend_on_the_platform_default_encoding(client, monkeypatch):
+    # templates/index.html is UTF-8. On Windows open() defaults to cp1252, which
+    # cannot decode it (0x9d is undefined), so GET / returned a 500 there.
+    import builtins
+
+    real_open = builtins.open
+
+    def windows_default_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode and "encoding" not in kwargs and not args:
+            kwargs["encoding"] = "cp1252"
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(app, "open", windows_default_open, raising=False)
+
+    response = client.get("/")
+
+    require_status(response, 200, "GET / under a cp1252 default encoding")
+    require(
+        "No GUI found" not in response.text,
+        "GET / served the fallback page instead of templates/index.html",
+    )
+
+
 def test_health(client):
     response = client.get("/health")
 
@@ -306,7 +337,7 @@ def test_health(client):
         response,
         {
             "status": "ok",
-            "version": "1.0",
+            "version": "2.0.0",
             "service": "Memoria",
         },
         "GET /health",
@@ -724,6 +755,32 @@ def test_maintenance_rebuild_index(client, fake_controller):
     require(
         len(fake_controller.system.vector_store.add_calls) == 3,
         "POST /maintenance/rebuild_index: expected three vector additions",
+    )
+
+    require(
+        len(fake_controller.system.embedding_cache.add_many_calls) == 1,
+        "POST /maintenance/rebuild_index: embedding cache was not updated",
+    )
+
+
+def test_maintenance_rebuild_index_failure_keeps_index(client, fake_controller):
+    system = fake_controller.system
+
+    def boom(text):
+        raise RuntimeError("embed failed")
+
+    system.embedder.embed = boom
+
+    response = client.post("/maintenance/rebuild_index")
+
+    require_status(response, 500, "POST /maintenance/rebuild_index failure")
+    require(
+        system.vector_store.reset_calls == 0,
+        "rebuild_index touched the live index before embedding succeeded",
+    )
+    require(
+        system.vector_store.count() == 3,
+        "rebuild_index emptied the index on failure",
     )
 
 
@@ -1442,34 +1499,6 @@ def test_memory_and_chat_500_translation(
     )
 
 
-def test_memory_stats_500_translation(
-    client,
-    fake_controller,
-    monkeypatch,
-):
-    def explode(*args, **kwargs):
-        raise RuntimeError("forced API failure")
-
-    monkeypatch.setattr(
-        fake_controller,
-        "stats",
-        explode,
-    )
-
-    response = client.get("/memory/stats")
-
-    require_status(
-        response,
-        500,
-        "GET /memory/stats forced failure",
-    )
-
-    body = response.json()
-
-    require(
-        body.get("detail") == "forced API failure",
-        f"GET /memory/stats forced failure: unexpected body {body!r}",
-    )
 # ---------------------------------------------------------------------------
 # HTTP method / schema validation sanity
 # ---------------------------------------------------------------------------

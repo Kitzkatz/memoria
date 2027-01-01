@@ -1,0 +1,6 @@
+title: Memoria
+description: Local-first, LLM-agnostic memory infrastructure
+markdown: kramdown
+defaults:
+  - scope: {path: ""}
+    values: {layout: default}
